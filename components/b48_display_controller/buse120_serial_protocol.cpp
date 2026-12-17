@@ -1,176 +1,111 @@
 #include "buse120_serial_protocol.h"
+#include "character_mappings.h"
+
 #include "esphome/core/log.h"
-#include <cstring>
+
+#include <algorithm>
+#include <cstdio>
 
 namespace esphome {
 namespace b48_display_controller {
 
 static const char *const TAG = "buse120";
 
+static constexpr char CR = 0x0D;
+static constexpr char DISPLAY_ESCAPE = 0x0E;  // Starts a two-byte display character
+static constexpr size_t MAX_SHORT_TEXT_BYTES = 15;
+// Tested on the panel: 230 encoded bytes are fine, 240 corrupt the display.
+static constexpr size_t MAX_SCROLLING_BYTES = 230;
+
+uint8_t BUSE120SerialProtocol::checksum(const std::string &payload) {
+  uint8_t sum = 0x7F;
+  for (char c : payload)
+    sum ^= static_cast<uint8_t>(c);
+  return sum ^ CR;
+}
+
 bool BUSE120SerialProtocol::send_command(const std::string &payload) {
-  if (!this->uart_) {
-    ESP_LOGE(TAG, "UART not initialized");
+  if (this->uart_ == nullptr) {
+    ESP_LOGE(TAG, "UART not set");
     return false;
   }
-
-  uint8_t checksum = calculate_checksum(payload);
-
-  // Log the command and bytes for debugging
-  ESP_LOGV(TAG, "Sending command: %s", payload.c_str());
-  std::string debug_bytes;
+#if ESPHOME_LOG_LEVEL >= ESPHOME_LOG_LEVEL_VERBOSE
+  std::string hex;
   for (char c : payload) {
-    char hex[4];
-    snprintf(hex, sizeof(hex), "%02X ", static_cast<uint8_t>(c));
-    debug_bytes += hex;
+    char buf[4];
+    snprintf(buf, sizeof(buf), "%02X ", static_cast<uint8_t>(c));
+    hex += buf;
   }
-  ESP_LOGV(TAG, "Bytes: %s", debug_bytes.c_str());
-
-  // Send payload
-  this->uart_->write_array(reinterpret_cast<const uint8_t *>(payload.c_str()), payload.length());
-
-  // Send terminator (CR)
+  ESP_LOGV(TAG, "TX %s", hex.c_str());
+#endif
+  this->uart_->write_array(reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
   this->uart_->write_byte(CR);
-
-  // Send checksum
-  this->uart_->write_byte(checksum);
-
+  this->uart_->write_byte(checksum(payload));
   return true;
 }
 
-uint8_t BUSE120SerialProtocol::calculate_checksum(const std::string &payload) {
-  uint8_t checksum = 0x7F;
-
-  // XOR with each byte in the payload
-  for (char c : payload) {
-    checksum ^= static_cast<uint8_t>(c);
-  }
-
-  // XOR with the terminator (CR)
-  checksum ^= CR;
-
-  return checksum;
-}
-
-std::string BUSE120SerialProtocol::encode_czech_characters(const std::string &text) {
-  // Use the new character mapping manager for encoding
-  return CharacterMappingManager::get_instance().encode_for_display(text);
-}
-
 std::string BUSE120SerialProtocol::safe_truncate(const std::string &text, size_t max_bytes) {
-  if (text.length() <= max_bytes) {
+  if (text.size() <= max_bytes)
     return text;
-  }
-  
-  // Find safe truncation point that doesn't break \x0e sequences
-  for (size_t i = max_bytes; i > 0; --i) {
-    // Check if we're about to break a \x0e sequence
-    if (i > 0 && static_cast<unsigned char>(text[i - 1]) == 0x0e) {
-      // We're at the second byte of \x0e sequence - move back to before \x0e
-      return text.substr(0, i - 1);
-    }
-    // If we're at a safe boundary, truncate here
-    unsigned char c = static_cast<unsigned char>(text[i]);
-    if (c < 0x80 || c == 0x0e) {  // ASCII or start of display sequence
-      return text.substr(0, i);
-    }
-  }
-  
-  // Fallback - return empty string if we can't find a safe point
-  return "";
+  // Do not end with the escape byte of a two-byte display character
+  size_t cut = max_bytes;
+  if (cut > 0 && text[cut - 1] == DISPLAY_ESCAPE)
+    cut--;
+  return text.substr(0, cut);
 }
 
 void BUSE120SerialProtocol::send_line_number(int line) {
-  char payload[5];
+  char payload[8];
   snprintf(payload, sizeof(payload), "l%03d", line);
-  send_command(payload);
+  this->send_command(payload);
 }
 
 void BUSE120SerialProtocol::send_tarif_zone(int zone) {
-  char payload[9];
+  char payload[12];
   snprintf(payload, sizeof(payload), "e%03d000", zone);
-  send_command(payload);
+  this->send_command(payload);
 }
 
 void BUSE120SerialProtocol::send_static_intro(const std::string &text) {
-  // Convert Czech characters to display encoding first
-  std::string encoded = encode_czech_characters(text);
-  // Safely truncate to 15 bytes without breaking multi-byte sequences
-  std::string truncated = safe_truncate(encoded, 15);
-  std::string payload = "zI " + truncated;
-  send_command(payload);
-}
-
-void BUSE120SerialProtocol::send_scrolling_message(const std::string &text) {
-  // BUSE120 display accepts max ~230 bytes of encoded message content.
-  // Tested: 230 ASCII chars OK, 240 causes display corruption.
-  //
-  // Strategy: encode first, check length. If over limit, try to find a good
-  // cut point in the original UTF-8 text (sentence end with '.'), then re-encode.
-  // If no good cut point, hard truncate encoded output and append "...".
-  static constexpr size_t MAX_ENCODED_BYTES = 230;
-
-  std::string encoded = encode_czech_characters(text);
-
-  if (encoded.length() <= MAX_ENCODED_BYTES) {
-    std::string payload = "zM " + encoded;
-    send_command(payload);
-    return;
-  }
-
-  ESP_LOGW("buse120", "Scrolling message too long: %zu encoded bytes (max %zu), truncating",
-           encoded.length(), MAX_ENCODED_BYTES);
-
-  // Try to find a sentence boundary (period followed by space) in original text
-  // Search backwards from an estimated safe character position
-  size_t estimated_chars = text.length() * MAX_ENCODED_BYTES / encoded.length();
-  std::string best_cut;
-
-  for (size_t i = estimated_chars; i > estimated_chars / 2; --i) {
-    if (i < text.length() && text[i] == '.' && (i + 1 >= text.length() || text[i + 1] == ' ')) {
-      std::string candidate = text.substr(0, i + 1);  // include the period
-      std::string candidate_encoded = encode_czech_characters(candidate);
-      if (candidate_encoded.length() <= MAX_ENCODED_BYTES) {
-        best_cut = candidate_encoded;
-        break;
-      }
-    }
-  }
-
-  if (!best_cut.empty()) {
-    std::string payload = "zM " + best_cut;
-    send_command(payload);
-  } else {
-    // No good sentence boundary — hard truncate and append "..."
-    std::string truncated = safe_truncate(encoded, MAX_ENCODED_BYTES - 3);
-    truncated += "...";
-    std::string payload = "zM " + truncated;
-    send_command(payload);
-  }
+  this->send_command("zI " + safe_truncate(encode_for_display(text), MAX_SHORT_TEXT_BYTES));
 }
 
 void BUSE120SerialProtocol::send_next_message_hint(const std::string &text) {
-  // Convert Czech characters to display encoding first
-  std::string encoded = encode_czech_characters(text);
-  // Safely truncate to 15 bytes without breaking multi-byte sequences
-  std::string truncated = safe_truncate(encoded, 15);
-  std::string payload = "v " + truncated;
-  send_command(payload);
+  this->send_command("v " + safe_truncate(encode_for_display(text), MAX_SHORT_TEXT_BYTES));
+}
+
+void BUSE120SerialProtocol::send_scrolling_message(const std::string &text) {
+  std::string encoded = encode_for_display(text);
+  if (encoded.size() > MAX_SCROLLING_BYTES) {
+    ESP_LOGW(TAG, "Scrolling message too long (%zu encoded bytes, max %zu), truncating", encoded.size(),
+             MAX_SCROLLING_BYTES);
+    // Prefer ending at a sentence ("." followed by a space or the end) in the second half of the text
+    std::string best_cut;
+    size_t estimate = text.size() * MAX_SCROLLING_BYTES / encoded.size();
+    for (size_t i = std::min(estimate, text.size() - 1); i > estimate / 2; --i) {
+      if (text[i] == '.' && (i + 1 == text.size() || text[i + 1] == ' ')) {
+        std::string candidate = encode_for_display(text.substr(0, i + 1));
+        if (candidate.size() <= MAX_SCROLLING_BYTES) {
+          best_cut = std::move(candidate);
+          break;
+        }
+      }
+    }
+    encoded = !best_cut.empty() ? best_cut : safe_truncate(encoded, MAX_SCROLLING_BYTES - 3) + "...";
+  }
+  this->send_command("zM " + encoded);
 }
 
 void BUSE120SerialProtocol::send_time_update(int hour, int minute) {
-  char payload[6];
+  char payload[8];
   snprintf(payload, sizeof(payload), "u%02d%02d", hour, minute);
-  send_command(payload);
+  this->send_command(payload);
 }
 
 void BUSE120SerialProtocol::switch_to_cycle(int cycle) {
-  char payload[4];
+  char payload[8];
   snprintf(payload, sizeof(payload), "xC%d", cycle);
-  send_command(payload);
-}
-
-bool BUSE120SerialProtocol::send_raw_payload(const std::string &raw_payload) {
-  return send_command(raw_payload);
+  this->send_command(payload);
 }
 
 }  // namespace b48_display_controller
