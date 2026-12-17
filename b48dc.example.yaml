@@ -47,20 +47,12 @@ api:
             ESP_LOGI("ha_service", "Adding message: text='%s', priority=%d, line=%d, zone=%d, duration=%d", 
                     message_text.c_str(), priority, line_number, tarif_zone, duration);
             
-            // Simplified call to the unified add_message method
-            // The controller handles persistence/expiry based on duration internally.
-            // duration <= 0: permanent message (never expires)
-            // 0 < duration < 600: ephemeral message (displayed briefly, not stored in DB)
-            // duration >= 600: regular message with expiration
-            
-            id(display_controller).add_message(
-              priority, line_number, tarif_zone, 
-              intro_text, message_text, hint_text, 
-              duration, // Pass duration directly
-              "HomeAssistant" // source_info
-            );
-
-# Define services directly in the b48_display_controller component
+            // duration <= 0: permanent message, stored in the database
+            // 0 < duration < 3600: ephemeral message, RAM only, shown until it expires
+            //   (priority >= emergency_priority_threshold interrupts the display immediately)
+            // duration >= 3600: stored in the database, expires after duration seconds
+            id(display_controller).add_message(priority, line_number, tarif_zone, intro_text, message_text, hint_text,
+                                               duration, "HomeAssistant");
 
 logger:
   level: DEBUG  # Change to DEBUG to get more detailed logs

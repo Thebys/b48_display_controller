@@ -1,5 +1,7 @@
 # B48 Display Controller - Home Assistant Integration Specification
 
+> Original design document. The actions that actually exist are listed in the README.
+
 This document outlines the integration points between the `b48_display_controller` component and Home Assistant via the ESPHome API. The goal is to provide robust control and monitoring capabilities with minimal need for custom lambda functions in the user's YAML configuration.
 
 ## Exposed Services

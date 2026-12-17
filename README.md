@@ -46,6 +46,26 @@ See `b48dc.example.yaml` for example ESPHome device configuration.
 - The bundled SQLite (`esp32-idf-sqlite3/`) is a patched copy, do not replace it with upstream
   (see `BUGS.md`)
 
+**Home Assistant actions** (besides `add_display_message` defined in the YAML):
+`delete_persistent_message(message_id)`, `wipe_database`, `dump_messages_for_diagnostics`,
+`purge_disabled_messages`, `display_filesystem_stats`, `pause_display_state_machine`,
+`resume_display_state_machine`, `send_raw_buse_command(payload)` (only while paused, `\xHH` escapes allowed).
+
+**Message lifetime:** duration `0` = permanent; `< 3600 s` = ephemeral (RAM only, shown until it expires;
+priority >= `emergency_priority_threshold` interrupts the display); otherwise stored with an expiry. Deleted
+messages are disabled and physically removed by the periodic purge. The default messages are only added to a
+newly created database.
+
+**Web UI / REST API:** `http://<device>/b48/` (needs `web_server:` and `web_ui:`), API under `/b48/api/v1/`
+(routes documented in `b48_web_handler.h`).
+
+## 🧪 Development
+
+- `scripts/run_host_tests.sh` - host unit tests (C++20 compiler only, no ESPHome needed)
+- `scripts/build_web_index.py` - regenerate `b48_web_index.h` after editing `b48_web_ui.html`
+- Persistence checks: compare `datetime_added` in the `dump_messages_for_diagnostics` output before and after a
+  reboot; identical message texts prove nothing (a recreated database gets the same default messages).
+
 **Getting Started**: This project requires some electronics knowledge for the level shifter setup. Feel free to reach out for help - integrating legacy displays can be tricky! Check `specs/` directory for documentation (note: under active development).
 
 ## ⚠️ Compatibility Note
