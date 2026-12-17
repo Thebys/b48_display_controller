@@ -53,7 +53,9 @@
 #define SQLITE_OMIT_FOREIGN_KEY              1
 #define SQLITE_OMIT_GET_TABLE                1
 #define SQLITE_OMIT_INCRBLOB                 1
-#define SQLITE_OMIT_INTEGRITY_CHECK          1
+/* Needed by the boot-time PRAGMA quick_check in b48_database_manager.cpp. When omitted, SQLite ignores the
+** pragma silently (no row returned), which the boot check once misread as corruption and wiped the database. */
+#undef SQLITE_OMIT_INTEGRITY_CHECK
 #undef SQLITE_OMIT_LIKE_OPTIMIZATION
 #define SQLITE_OMIT_LOAD_EXTENSION           1
 #undef SQLITE_OMIT_LOCALTIME

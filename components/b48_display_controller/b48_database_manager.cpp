@@ -144,26 +144,41 @@ bool B48DatabaseManager::initialize() {
   esp_task_wdt_reset();
 
   // --- Integrity Check ---
-  // Detect internally corrupted databases that have valid headers but malformed pages
+  // Detect internally corrupted databases that have valid headers but malformed pages.
+  // The database is deleted ONLY on positive evidence of corruption: a check result other than "ok", or
+  // SQLITE_CORRUPT / SQLITE_NOTADB. If the check cannot run at all (e.g. no row returned because the pragma is
+  // compiled out, out of memory, I/O error) the database is kept: wiping on "unknown" destroyed every database
+  // on every boot while SQLITE_OMIT_INTEGRITY_CHECK was set.
   if (file_exists && valid_sqlite_header) {
-    ESP_LOGI(TAG, "Running integrity check on existing database...");
+    ESP_LOGI(TAG, "Running quick integrity check on existing database...");
     sqlite3_stmt *integrity_stmt = nullptr;
-    rc = sqlite3_prepare_v2(this->db_, "PRAGMA integrity_check(1);", -1, &integrity_stmt, nullptr);
-    bool integrity_ok = false;
-    if (rc == SQLITE_OK && sqlite3_step(integrity_stmt) == SQLITE_ROW) {
-      const char *result = reinterpret_cast<const char *>(sqlite3_column_text(integrity_stmt, 0));
-      if (result && strcmp(result, "ok") == 0) {
-        integrity_ok = true;
-        ESP_LOGI(TAG, "Database integrity check passed.");
+    rc = sqlite3_prepare_v2(this->db_, "PRAGMA quick_check(1);", -1, &integrity_stmt, nullptr);
+    bool corrupted = false;
+    if (rc == SQLITE_OK) {
+      int step_rc = sqlite3_step(integrity_stmt);
+      if (step_rc == SQLITE_ROW) {
+        const char *result = reinterpret_cast<const char *>(sqlite3_column_text(integrity_stmt, 0));
+        if (result != nullptr && strcmp(result, "ok") == 0) {
+          ESP_LOGI(TAG, "Database integrity check passed.");
+        } else {
+          corrupted = true;
+          ESP_LOGE(TAG, "Database integrity check FAILED: %s", result ? result : "null");
+        }
+      } else if (step_rc == SQLITE_CORRUPT || step_rc == SQLITE_NOTADB) {
+        corrupted = true;
+        ESP_LOGE(TAG, "Database integrity check reports corruption (rc=%d)", step_rc);
       } else {
-        ESP_LOGE(TAG, "Database integrity check FAILED: %s", result ? result : "null");
+        ESP_LOGW(TAG, "Integrity check returned no result (rc=%d), keeping the database", step_rc);
       }
+    } else if (rc == SQLITE_CORRUPT || rc == SQLITE_NOTADB) {
+      corrupted = true;
+      ESP_LOGE(TAG, "Database is corrupted, cannot prepare integrity check (rc=%d)", rc);
     } else {
-      ESP_LOGE(TAG, "Could not execute integrity check (rc=%d)", rc);
+      ESP_LOGW(TAG, "Could not prepare integrity check (rc=%d), keeping the database", rc);
     }
     if (integrity_stmt) sqlite3_finalize(integrity_stmt);
 
-    if (!integrity_ok) {
+    if (corrupted) {
       ESP_LOGW(TAG, "Corrupted database detected — deleting and recreating...");
       sqlite3_close(this->db_);
       this->db_ = nullptr;

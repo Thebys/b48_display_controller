@@ -33,16 +33,21 @@ static bool file_exists_vfs(const char *path) {
   return false;
 }
 
-// Helper function to get file size using fopen/fseek
+// Helper function to get file size using fopen/fseek.
+// Returns SIZE_MAX when the size cannot be determined, so that callers deleting "too small" (corrupt) files never
+// delete a database just because opening it failed transiently.
 static size_t get_file_size_vfs(const char *path) {
   FILE *f = fopen(path, "r");
-  if (f) {
-    fseek(f, 0, SEEK_END);
-    size_t size = ftell(f);
-    fclose(f);
-    return size;
+  if (f == nullptr)
+    return SIZE_MAX;
+  size_t size = SIZE_MAX;
+  if (fseek(f, 0, SEEK_END) == 0) {
+    long pos = ftell(f);
+    if (pos >= 0)
+      size = static_cast<size_t>(pos);
   }
-  return 0;
+  fclose(f);
+  return size;
 }
 // Destructor
 B48DisplayController::~B48DisplayController() {}
