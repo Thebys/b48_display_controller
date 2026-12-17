@@ -59,7 +59,7 @@ class B48DatabaseManager {
   bool add_persistent_message(int priority, int line_number, int tarif_zone, const std::string &static_intro,
                               const std::string &scrolling_message, const std::string &next_message_hint,
                               int duration_seconds, const std::string &source_info, bool check_duplicates = true);
-  /// Returns false when the message does not exist.
+  /// Returns false when the message does not exist or is deleted. A changed duration counts from now.
   bool update_persistent_message(int message_id, int priority, bool is_enabled, int line_number, int tarif_zone,
                                  const std::string &static_intro, const std::string &scrolling_message,
                                  const std::string &next_message_hint, int duration_seconds,
@@ -67,8 +67,9 @@ class B48DatabaseManager {
   /// Disables the message; returns false when it does not exist.
   bool delete_persistent_message(int message_id);
 
-  /// Enabled, not yet expired messages, highest priority first.
-  std::vector<std::shared_ptr<MessageEntry>> get_active_persistent_messages();
+  /// Enabled, not yet expired messages, highest priority first. Returns false (and leaves `messages` unchanged)
+  /// when reading fails.
+  bool get_active_persistent_messages(std::vector<std::shared_ptr<MessageEntry>> &messages);
   /// Disables expired messages; returns their number, or -1 on error.
   int expire_old_messages();
   /// Deletes disabled messages; returns their number, or -1 on error.
@@ -81,6 +82,7 @@ class B48DatabaseManager {
 
  protected:
   bool open_();
+  bool quarantine_file_();
   bool exec_(const char *sql);
   bool create_schema_(bool &created);
   void bootstrap_default_messages_();

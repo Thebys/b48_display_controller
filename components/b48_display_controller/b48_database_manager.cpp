@@ -3,6 +3,7 @@
 #include "esphome/core/log.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <unistd.h>
 
@@ -144,10 +145,8 @@ bool B48DatabaseManager::open_() {
       return false;
     }
     if (broken) {
-      if (unlink(path) != 0) {
-        ESP_LOGE(TAG, "Cannot remove %s (errno %d)", path, errno);
+      if (!this->quarantine_file_())
         return false;
-      }
       exists = false;
     }
   }
@@ -185,10 +184,8 @@ bool B48DatabaseManager::open_() {
   ESP_LOGW(TAG, "Recreating the corrupted database");
   sqlite3_close(this->db_);
   this->db_ = nullptr;
-  if (unlink(path) != 0) {
-    ESP_LOGE(TAG, "Cannot remove %s (errno %d)", path, errno);
+  if (!this->quarantine_file_())
     return false;
-  }
   if (sqlite3_open_v2(path, &this->db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
     ESP_LOGE(TAG, "Cannot create %s: %s", path, sqlite3_errmsg(this->db_));
     sqlite3_close(this->db_);
@@ -196,6 +193,23 @@ bool B48DatabaseManager::open_() {
     return false;
   }
   return true;
+}
+
+/// Moves a broken database file aside to <path>.corrupt (replacing an older one) instead of deleting it, so that it
+/// can still be inspected or recovered.
+bool B48DatabaseManager::quarantine_file_() {
+  const std::string corrupt_path = this->database_path_ + ".corrupt";
+  unlink(corrupt_path.c_str());
+  if (rename(this->database_path_.c_str(), corrupt_path.c_str()) == 0) {
+    ESP_LOGW(TAG, "Moved the broken database to %s", corrupt_path.c_str());
+    return true;
+  }
+  if (unlink(this->database_path_.c_str()) == 0) {
+    ESP_LOGW(TAG, "Removed the broken database (could not move it, errno %d)", errno);
+    return true;
+  }
+  ESP_LOGE(TAG, "Cannot remove the broken database %s (errno %d)", this->database_path_.c_str(), errno);
+  return false;
 }
 
 bool B48DatabaseManager::exec_(const char *sql) {
@@ -215,8 +229,14 @@ bool B48DatabaseManager::create_schema_(bool &created) {
   int version = 0;
   {
     Statement query(this->db_, "SELECT value FROM schema_info WHERE key = 'schema_version';");
-    if (query.ok() && query.step() == SQLITE_ROW)
+    int rc = query.ok() ? query.step() : SQLITE_ERROR;
+    if (rc == SQLITE_ROW) {
       version = sqlite3_column_int(query.get(), 0);
+    } else if (rc != SQLITE_DONE) {
+      // Must not be mistaken for a new database (that would add the default messages again)
+      ESP_LOGE(TAG, "Cannot read the schema version: %s", sqlite3_errmsg(this->db_));
+      return false;
+    }
   }
   created = version < 1;
   if (!created)
@@ -331,10 +351,15 @@ bool B48DatabaseManager::update_persistent_message(int message_id, int priority,
                                                    const std::string &source_info) {
   if (this->db_ == nullptr)
     return false;
+  // A changed duration counts from now (the expiry is datetime_added + duration_seconds; SET expressions see the
+  // old row). Deleted messages are not touched, so an edit cannot bring one back.
   Statement update(this->db_, R"SQL(
-    UPDATE messages SET priority = ?, is_enabled = ?, line_number = ?, tarif_zone = ?, static_intro = ?,
-                        scrolling_message = ?, next_message_hint = ?, duration_seconds = ?, source_info = ?
-    WHERE message_id = ?;
+    UPDATE messages SET priority = ?1, is_enabled = ?2, line_number = ?3, tarif_zone = ?4, static_intro = ?5,
+                        scrolling_message = ?6, next_message_hint = ?7,
+                        datetime_added = CASE WHEN IFNULL(duration_seconds, 0) != IFNULL(?8, 0) THEN ?11
+                                              ELSE datetime_added END,
+                        duration_seconds = ?8, source_info = ?9
+    WHERE message_id = ?10 AND is_enabled = 1;
   )SQL");
   if (!update.ok())
     return false;
@@ -348,10 +373,11 @@ bool B48DatabaseManager::update_persistent_message(int message_id, int priority,
   update.bind_optional(8, duration_seconds);
   update.bind_optional(9, source_info);
   update.bind(10, message_id);
+  update.bind_int64(11, time(nullptr));
   if (!update.run())
     return false;
   if (sqlite3_changes(this->db_) == 0) {
-    ESP_LOGW(TAG, "Message %d does not exist", message_id);
+    ESP_LOGW(TAG, "Message %d does not exist or is deleted", message_id);
     return false;
   }
   ESP_LOGI(TAG, "Updated message %d", message_id);
@@ -375,10 +401,10 @@ bool B48DatabaseManager::delete_persistent_message(int message_id) {
   return true;
 }
 
-std::vector<std::shared_ptr<MessageEntry>> B48DatabaseManager::get_active_persistent_messages() {
-  std::vector<std::shared_ptr<MessageEntry>> messages;
+bool B48DatabaseManager::get_active_persistent_messages(std::vector<std::shared_ptr<MessageEntry>> &result) {
   if (this->db_ == nullptr)
-    return messages;
+    return false;
+  std::vector<std::shared_ptr<MessageEntry>> messages;
   Statement query(this->db_, R"SQL(
     SELECT message_id, priority, line_number, tarif_zone, static_intro, scrolling_message, next_message_hint,
            datetime_added, duration_seconds
@@ -387,7 +413,7 @@ std::vector<std::shared_ptr<MessageEntry>> B48DatabaseManager::get_active_persis
     ORDER BY priority DESC, message_id ASC;
   )SQL");
   if (!query.ok())
-    return messages;
+    return false;
   query.bind_int64(1, time(nullptr));
   int rc;
   while ((rc = query.step()) == SQLITE_ROW) {
@@ -400,10 +426,13 @@ std::vector<std::shared_ptr<MessageEntry>> B48DatabaseManager::get_active_persis
       msg->expiry_time = static_cast<time_t>(sqlite3_column_int64(row, 7)) + msg->duration_seconds;
     messages.push_back(std::move(msg));
   }
-  if (rc != SQLITE_DONE)
+  if (rc != SQLITE_DONE) {
     ESP_LOGE(TAG, "Reading messages failed: %s", sqlite3_errmsg(this->db_));
+    return false;
+  }
   ESP_LOGD(TAG, "Loaded %zu messages", messages.size());
-  return messages;
+  result = std::move(messages);
+  return true;
 }
 
 int B48DatabaseManager::expire_old_messages() {

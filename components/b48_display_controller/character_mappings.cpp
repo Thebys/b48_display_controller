@@ -144,7 +144,8 @@ std::string encode_for_display(const std::string &text) {
   while (i < text.size()) {
     const auto c = static_cast<unsigned char>(text[i]);
     if (c < 0x80) {
-      out += static_cast<char>(c);
+      // Control characters (CR ends an IBIS command early, LF from a textarea) become a space
+      out += c < 0x20 ? ' ' : static_cast<char>(c);
       i++;
       continue;
     }

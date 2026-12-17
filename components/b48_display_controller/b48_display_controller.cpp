@@ -4,7 +4,6 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
-#include <driver/gpio.h>
 #include <esp_heap_caps.h>
 #include <esp_littlefs.h>
 #include <esp_partition.h>
@@ -80,10 +79,9 @@ static void normalize_message_fields(int &priority, int &line_number, int &tarif
 // ===================================== Setup =====================================
 
 void B48DisplayController::setup() {
-  if (this->display_enable_pin_ >= 0) {
-    auto pin = static_cast<gpio_num_t>(this->display_enable_pin_);
-    gpio_set_direction(pin, GPIO_MODE_OUTPUT);
-    gpio_set_level(pin, 1);
+  if (this->display_enable_pin_ != nullptr) {
+    this->display_enable_pin_->setup();
+    this->display_enable_pin_->digital_write(true);
   }
 
   this->register_actions_();
@@ -111,6 +109,7 @@ void B48DisplayController::register_actions_() {
   this->register_service(&B48DisplayController::on_delete_message_action_, "delete_persistent_message",
                          {"message_id"});
   this->register_service(&B48DisplayController::on_wipe_database_action_, "wipe_database");
+  this->register_service(&B48DisplayController::format_storage, "format_storage");
   this->register_service(&B48DisplayController::dump_database_for_diagnostics, "dump_messages_for_diagnostics");
   this->register_service(&B48DisplayController::on_purge_action_, "purge_disabled_messages");
   this->register_service(&B48DisplayController::display_filesystem_stats, "display_filesystem_stats");
@@ -119,10 +118,25 @@ void B48DisplayController::register_actions_() {
   this->register_service(&B48DisplayController::resume_state_machine, "resume_display_state_machine");
 }
 
+/// Whether block 0 or 1 of the partition holds a LittleFS superblock ("littlefs" at offset 8 of a metadata block).
+/// Errs on the side of "yes" when the flash cannot be read, so that nothing gets formatted on a read error.
+static bool has_littlefs_superblock(const esp_partition_t *partition) {
+  static constexpr uint32_t BLOCK_SIZE = 4096;  // esp_littlefs uses the flash sector size
+  for (uint32_t block = 0; block < 2; block++) {
+    char buf[16];
+    if (esp_partition_read(partition, block * BLOCK_SIZE, buf, sizeof(buf)) != ESP_OK)
+      return true;
+    if (memcmp(buf + 8, "littlefs", 8) == 0)
+      return true;
+  }
+  return false;
+}
+
 bool B48DisplayController::initialize_filesystem_() {
   // The partition keeps its SPIFFS subtype (that is how the devices were flashed), it is mounted as LittleFS.
-  if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, LITTLEFS_LABEL) ==
-      nullptr) {
+  const esp_partition_t *partition =
+      esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, LITTLEFS_LABEL);
+  if (partition == nullptr) {
     ESP_LOGE(TAG, "No data partition labelled '%s', check the partition table", LITTLEFS_LABEL);
     return false;
   }
@@ -133,9 +147,15 @@ bool B48DisplayController::initialize_filesystem_() {
   conf.format_if_mount_failed = false;
   esp_err_t err = esp_vfs_littlefs_register(&conf);
   if (err == ESP_FAIL) {
-    // ESP_FAIL is a failed mount: the filesystem is corrupted or was never formatted, and formatting is the only
-    // way to a working filesystem. Any other error (e.g. ESP_ERR_INVALID_STATE, "already mounted") must not format.
-    ESP_LOGW(TAG, "LittleFS mount failed, formatting the partition");
+    // ESP_FAIL is any failed mount: an erased partition, but also a flash read error, out of memory or a filesystem
+    // written by a newer littlefs. Only a partition without any LittleFS superblock is formatted automatically;
+    // otherwise the data is kept and the device runs without database (format_storage action to start over).
+    if (has_littlefs_superblock(partition)) {
+      ESP_LOGE(TAG, "LittleFS mount failed although the partition contains a filesystem; not formatting it. "
+                    "Use the format_storage action to start over");
+      return false;
+    }
+    ESP_LOGW(TAG, "No filesystem on the '%s' partition, formatting it", LITTLEFS_LABEL);
     err = esp_littlefs_format(LITTLEFS_LABEL);
     if (err == ESP_OK)
       err = esp_vfs_littlefs_register(&conf);
@@ -186,8 +206,7 @@ void B48DisplayController::dump_config() {
   ESP_LOGCONFIG(TAG, "  Time sync interval: %d s", this->time_sync_interval_s_);
   ESP_LOGCONFIG(TAG, "  Emergency priority threshold: %d", this->emergency_priority_threshold_);
   ESP_LOGCONFIG(TAG, "  Purge interval: %d h", this->purge_interval_hours_);
-  if (this->display_enable_pin_ >= 0)
-    ESP_LOGCONFIG(TAG, "  Display enable pin: GPIO%d", this->display_enable_pin_);
+  LOG_PIN("  Display enable pin: ", this->display_enable_pin_);
   std::lock_guard<std::mutex> lock(this->message_mutex_);
   ESP_LOGCONFIG(TAG, "  Messages: %zu persistent, %zu ephemeral%s", this->persistent_messages_.size(),
                 this->ephemeral_messages_.size(), this->state_machine_paused_.load() ? ", state machine PAUSED" : "");
@@ -226,37 +245,35 @@ void B48DisplayController::loop() {
 }
 
 void B48DisplayController::process_pending_web_operations_() {
-  // One operation at a time, executed WITHOUT holding message_mutex_ (std::mutex is not recursive and the
-  // operations lock it themselves).
-  while (true) {
-    WebOperation op;
-    {
-      std::lock_guard<std::mutex> lock(this->message_mutex_);
-      if (this->pending_web_ops_.empty())
-        return;
-      op = std::move(this->pending_web_ops_.front());
-      this->pending_web_ops_.pop_front();
-    }
-    switch (op.type) {
-      case WebOperation::CREATE:
-        this->add_message(op.priority, op.line_number, op.tarif_zone, op.static_intro, op.scrolling_message,
-                          op.next_message_hint, op.duration_seconds, "WebUI", false);
-        break;
-      case WebOperation::UPDATE:
-        this->update_message(op.message_id, op.priority, true, op.line_number, op.tarif_zone, op.static_intro,
-                             op.scrolling_message, op.next_message_hint, op.duration_seconds, "WebUI");
-        break;
-      case WebOperation::DELETE:
-        this->delete_persistent_message(op.message_id);
-        break;
-    }
+  // One operation per loop() (each is a database commit that rewrites the file on LittleFS), executed WITHOUT
+  // holding message_mutex_ (std::mutex is not recursive and the operations lock it themselves).
+  WebOperation op;
+  {
+    std::lock_guard<std::mutex> lock(this->message_mutex_);
+    if (this->pending_web_ops_.empty())
+      return;
+    op = std::move(this->pending_web_ops_.front());
+    this->pending_web_ops_.pop_front();
+  }
+  switch (op.type) {
+    case WebOperation::CREATE:
+      this->add_message(op.priority, op.line_number, op.tarif_zone, op.static_intro, op.scrolling_message,
+                        op.next_message_hint, op.duration_seconds, "WebUI", false);
+      break;
+    case WebOperation::UPDATE:
+      this->update_message(op.message_id, op.priority, true, op.line_number, op.tarif_zone, op.static_intro,
+                           op.scrolling_message, op.next_message_hint, op.duration_seconds, "WebUI");
+      break;
+    case WebOperation::DELETE:
+      this->delete_persistent_message(op.message_id);
+      break;
   }
 }
 
 bool B48DisplayController::refresh_message_cache_() {
-  if (!this->db_manager_)
-    return false;
-  auto messages = this->db_manager_->get_active_persistent_messages();
+  std::vector<std::shared_ptr<MessageEntry>> messages;
+  if (!this->db_manager_ || !this->db_manager_->get_active_persistent_messages(messages))
+    return false;  // Keep the current cache when the database cannot be read
   // Forget display times of messages that are gone
   for (auto it = this->persistent_last_shown_.begin(); it != this->persistent_last_shown_.end();) {
     bool exists = std::any_of(messages.begin(), messages.end(),
@@ -402,7 +419,7 @@ std::shared_ptr<MessageEntry> B48DisplayController::select_next_message_() {
              best->is_ephemeral ? "ephemeral" : "persistent", best->message_id, best->priority, best_weight,
              candidates.size(), best->static_intro.c_str());
   } else {
-    ESP_LOGW(TAG, "No message to show");
+    ESP_LOGD(TAG, "No message to show");
   }
   return best;
 }
@@ -558,6 +575,15 @@ bool B48DisplayController::wipe_and_reinitialize_database() {
   }
   this->pending_message_cache_refresh_.store(true);
   return true;
+}
+
+void B48DisplayController::format_storage() {
+  ESP_LOGW(TAG, "Formatting the storage partition, all messages are lost");
+  this->db_manager_.reset();
+  esp_vfs_littlefs_unregister(LITTLEFS_LABEL);  // Fails harmlessly when it is not mounted
+  esp_err_t err = esp_littlefs_format(LITTLEFS_LABEL);
+  ESP_LOGW(TAG, "Format: %s, rebooting", esp_err_to_name(err));
+  App.safe_reboot();
 }
 
 bool B48DisplayController::purge_disabled_messages() {

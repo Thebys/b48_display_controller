@@ -1,6 +1,7 @@
 import logging
 import os
 
+from esphome import pins
 import esphome.codegen as cg
 from esphome.components import sensor, uart, web_server_base
 from esphome.components.esp32 import add_idf_component, require_vfs_dir
@@ -72,14 +73,15 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(): cv.declare_id(B48DisplayController),
             cv.Required(CONF_UART_ID): cv.use_id(uart.UARTComponent),
             cv.Required(CONF_DATABASE_PATH): cv.string,
-            cv.Optional(CONF_TRANSITION_DURATION, default=4): cv.positive_int,
-            cv.Optional(CONF_TIME_SYNC_INTERVAL, default=60): cv.positive_int,
+            cv.Optional(CONF_TRANSITION_DURATION, default=4): cv.int_range(min=0, max=60),
+            # Seconds between time updates sent to the display, 0 disables them
+            cv.Optional(CONF_TIME_SYNC_INTERVAL, default=60): cv.int_range(min=0, max=3600),
             cv.Optional(CONF_EMERGENCY_PRIORITY_THRESHOLD, default=95): cv.int_range(min=0, max=100),
             cv.Optional(CONF_RUN_TESTS_ON_STARTUP): _removed_option,
             cv.Optional(CONF_WIPE_DATABASE_ON_BOOT, default=False): cv.boolean,
-            cv.Optional(CONF_DISPLAY_ENABLE_PIN): cv.int_range(min=0, max=39),
+            cv.Optional(CONF_DISPLAY_ENABLE_PIN): pins.internal_gpio_output_pin_schema,
             cv.Optional(CONF_MESSAGE_QUEUE_SIZE_SENSOR): cv.use_id(Sensor),
-            cv.Optional(CONF_PURGE_INTERVAL_HOURS, default=24): cv.positive_int,
+            cv.Optional(CONF_PURGE_INTERVAL_HOURS, default=24): cv.int_range(min=1, max=24 * 365),
             cv.Optional(CONF_WEB_UI): WEB_UI_SCHEMA,
         }
     ).extend(cv.COMPONENT_SCHEMA),
@@ -103,7 +105,8 @@ async def to_code(config):
     cg.add(var.set_purge_interval_hours(config[CONF_PURGE_INTERVAL_HOURS]))
 
     if CONF_DISPLAY_ENABLE_PIN in config:
-        cg.add(var.set_display_enable_pin(config[CONF_DISPLAY_ENABLE_PIN]))
+        pin = await cg.gpio_pin_expression(config[CONF_DISPLAY_ENABLE_PIN])
+        cg.add(var.set_display_enable_pin(pin))
 
     if CONF_MESSAGE_QUEUE_SIZE_SENSOR in config:
         sens = await cg.get_variable(config[CONF_MESSAGE_QUEUE_SIZE_SENSOR])

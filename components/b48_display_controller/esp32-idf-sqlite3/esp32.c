@@ -54,11 +54,12 @@ static int esp32_Close(sqlite3_file *id) {
 
 static int esp32_Read(sqlite3_file *id, void *buffer, int amount, sqlite3_int64 offset) {
   esp32_file *file = (esp32_file *) id;
-  if (fseek(file->fd, (long) offset, SEEK_SET) != 0) {
-    /* Seeking beyond the end of the file may fail on LittleFS: treat it as reading past EOF. */
-    memset(buffer, 0, amount);
-    return SQLITE_IOERR_SHORT_READ;
-  }
+  /* LittleFS allows seeking past the end of the file, so a failed seek is a real I/O error (e.g. the flush of
+  ** buffered writes inside fseek() failed). It must not be reported as a short read: SQLite treats that as success
+  ** and would use a zero-filled page. */
+  if (fseek(file->fd, (long) offset, SEEK_SET) != 0)
+    return SQLITE_IOERR_READ;
+  clearerr(file->fd); /* The error flag is sticky; only this read should decide */
   size_t n_read = fread(buffer, 1, amount, file->fd);
   if (n_read == (size_t) amount)
     return SQLITE_OK;

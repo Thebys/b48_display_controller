@@ -46,6 +46,7 @@ int main() {
   expect("lone selector", "\xef\xb8\x8f", " ");
   expect("invalid UTF-8", "a\x80" "b\xc3", "a b ");
   expect("truncated sequence at end", "ok\xe2\x82", "ok ");
+  expect("control characters become spaces", "a\rb\nc\td", "a b c d");
 
   if (failures == 0)
     printf("test_encoder: all tests passed\n");

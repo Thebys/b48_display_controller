@@ -48,13 +48,14 @@ See `b48dc.example.yaml` for example ESPHome device configuration.
 
 **Home Assistant actions** (besides `add_display_message` defined in the YAML):
 `delete_persistent_message(message_id)`, `wipe_database`, `dump_messages_for_diagnostics`,
-`purge_disabled_messages`, `display_filesystem_stats`, `pause_display_state_machine`,
+`purge_disabled_messages`, `display_filesystem_stats`, `format_storage` (formats the storage partition and reboots), `pause_display_state_machine`,
 `resume_display_state_machine`, `send_raw_buse_command(payload)` (only while paused, `\xHH` escapes allowed).
 
 **Message lifetime:** duration `0` = permanent; `< 3600 s` = ephemeral (RAM only, shown until it expires;
 priority >= `emergency_priority_threshold` interrupts the display); otherwise stored with an expiry. Deleted
 messages are disabled and physically removed by the periodic purge. The default messages are only added to a
-newly created database.
+newly created database. Editing the duration counts it from the edit. A message with an expiry that arrives before
+the clock is synchronized (first seconds after boot) expires as soon as the clock is set.
 
 **Web UI / REST API:** `http://<device>/b48/` (needs `web_server:` and `web_ui:`), API under `/b48/api/v1/`
 (routes documented in `b48_web_handler.h`).

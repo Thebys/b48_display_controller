@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esphome/core/component.h"
+#include "esphome/core/gpio.h"
 #include "esphome/components/api/custom_api_device.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/uart/uart.h"
@@ -51,7 +52,7 @@ class B48DisplayController : public Component, public api::CustomAPIDevice {
   void set_emergency_priority_threshold(int threshold) { this->emergency_priority_threshold_ = threshold; }
   void set_wipe_database_on_boot(bool wipe) { this->wipe_database_on_boot_ = wipe; }
   /// Test boards only: GPIO pulled high at boot to power the display.
-  void set_display_enable_pin(int pin) { this->display_enable_pin_ = pin; }
+  void set_display_enable_pin(InternalGPIOPin *pin) { this->display_enable_pin_ = pin; }
   void set_purge_interval_hours(int hours) { this->purge_interval_hours_ = hours; }
   void set_message_queue_size_sensor(sensor::Sensor *sensor) { this->message_queue_size_sensor_ = sensor; }
 
@@ -73,6 +74,9 @@ class B48DisplayController : public Component, public api::CustomAPIDevice {
   bool delete_persistent_message(int message_id);
   bool wipe_and_reinitialize_database();
   bool purge_disabled_messages();
+  /// Formats the LittleFS partition (all messages are lost) and reboots. Recovery for a filesystem that cannot be
+  /// mounted: that is no longer formatted automatically when the partition still contains a filesystem.
+  void format_storage();
   void dump_database_for_diagnostics();
   void display_filesystem_stats() { this->log_filesystem_stats_(); }
 
@@ -148,7 +152,7 @@ class B48DisplayController : public Component, public api::CustomAPIDevice {
   int time_sync_interval_s_{60};
   int emergency_priority_threshold_{95};
   bool wipe_database_on_boot_{false};
-  int display_enable_pin_{-1};
+  InternalGPIOPin *display_enable_pin_{nullptr};
   int purge_interval_hours_{24};
   sensor::Sensor *message_queue_size_sensor_{nullptr};
 
