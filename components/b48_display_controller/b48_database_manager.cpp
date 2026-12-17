@@ -641,7 +641,7 @@ std::vector<std::shared_ptr<MessageEntry>> B48DatabaseManager::get_active_persis
   std::vector<std::shared_ptr<MessageEntry>> messages;
   // Filter active (enabled and not expired) messages using SQL
   time_t now_ts = time(nullptr);
-  ESP_LOGD(TAG, "Filtering active messages with timestamp: %lld", (long long) now_ts);
+  ESP_LOGV(TAG, "Filtering active messages with timestamp: %lld", (long long) now_ts);
   const char *query = R"SQL(
     SELECT message_id, priority, line_number, tarif_zone, static_intro,
            scrolling_message, next_message_hint, datetime_added, duration_seconds
@@ -662,16 +662,15 @@ std::vector<std::shared_ptr<MessageEntry>> B48DatabaseManager::get_active_persis
     ESP_LOGE(TAG, "Failed to prepare get_active_persistent_messages statement: %s", sqlite3_errmsg(this->db_));
     return messages;
   }
-  ESP_LOGI(TAG, "Now_ts (epoch): %lld", (long long) now_ts);
   sqlite3_bind_int64(stmt, 1, now_ts);
+  ESP_LOGV(TAG, "Now_ts (epoch): %lld", (long long) now_ts);
   char *expanded_sql = sqlite3_expanded_sql(stmt);
   if (expanded_sql) {
-    ESP_LOGI(TAG, "Expanded SQL: %s", expanded_sql);
+    ESP_LOGV(TAG, "Expanded SQL: %s", expanded_sql);
     sqlite3_free(expanded_sql);
   }
 
   int count = 0;
-  ESP_LOGD(TAG, "Starting to fetch messages from database");
 
   int step_result;
   while ((step_result = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -696,7 +695,7 @@ std::vector<std::shared_ptr<MessageEntry>> B48DatabaseManager::get_active_persis
     int duration_seconds = sqlite3_column_type(stmt, 8) == SQLITE_NULL ? 0 : sqlite3_column_int(stmt, 8);
     if (duration_seconds > 0)
       entry->expiry_time = added_time + duration_seconds;
-    ESP_LOGD(TAG, "Loaded message ID=%d, Priority=%d, Duration=%d", entry->message_id, entry->priority,
+    ESP_LOGV(TAG, "Loaded message ID=%d, Priority=%d, Duration=%d", entry->message_id, entry->priority,
              duration_seconds);
     messages.push_back(entry);
     count++;
@@ -706,7 +705,7 @@ std::vector<std::shared_ptr<MessageEntry>> B48DatabaseManager::get_active_persis
   }
   sqlite3_finalize(stmt);
   esp_task_wdt_reset();
-  ESP_LOGI(TAG, "Loaded %d messages from database", count);
+  ESP_LOGD(TAG, "Loaded %d messages from database", count);
   return messages;
 }
 
