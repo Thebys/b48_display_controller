@@ -7,6 +7,7 @@
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
 
+#include <cinttypes>
 #include <cstring>
 #include <mutex>
 
@@ -32,12 +33,14 @@ float B48WebHandler::get_setup_priority() const {
 
 bool B48WebHandler::canHandle(AsyncWebServerRequest *request) const {
   // Handle all requests starting with /b48/
-  std::string url = request->url().c_str();
-  return url.rfind("/b48/", 0) == 0 || url == "/b48";
+  char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  StringRef url = request->url_to(url_buf);
+  return url.starts_with("/b48/") || url == "/b48";
 }
 
 void B48WebHandler::handleRequest(AsyncWebServerRequest *request) {
-  std::string url = request->url().c_str();
+  char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  std::string url = request->url_to(url_buf).str();
   int method = request->method();
 
   ESP_LOGD(TAG, "Request: method=%d url=%s", method, url.c_str());
@@ -167,11 +170,10 @@ void B48WebHandler::handle_api_status(AsyncWebServerRequest *request) {
   int count = db->get_message_count();
   uint32_t uptime = millis() / 1000;
 
+  // Integers must go through printf: AsyncResponseStream::print() has no integer overload and
+  // would silently pick print(float), producing "8.000000".
   AsyncResponseStream *stream = request->beginResponseStream("application/json");
-  stream->print("{\"message_count\":");
-  stream->print(count);
-  stream->print(",\"uptime_seconds\":");
-  stream->print(uptime);
+  stream->printf("{\"message_count\":%d,\"uptime_seconds\":%" PRIu32, count, uptime);
   stream->print(",\"device_name\":\"");
   stream->print(App.get_name().c_str());
   stream->print("\"}");
@@ -385,15 +387,8 @@ void B48WebHandler::write_json_escaped(AsyncResponseStream *stream, const std::s
 }
 
 void B48WebHandler::write_message_json(AsyncResponseStream *stream, const std::shared_ptr<MessageEntry> &msg) {
-  stream->print("{\"id\":");
-  stream->print(msg->message_id);
-  stream->print(",\"priority\":");
-  stream->print(msg->priority);
-  stream->print(",\"is_enabled\":true");
-  stream->print(",\"line_number\":");
-  stream->print(msg->line_number);
-  stream->print(",\"tarif_zone\":");
-  stream->print(msg->tarif_zone);
+  stream->printf("{\"id\":%d,\"priority\":%d,\"is_enabled\":true,\"line_number\":%d,\"tarif_zone\":%d",
+                 msg->message_id, msg->priority, msg->line_number, msg->tarif_zone);
   stream->print(",\"static_intro\":\"");
   write_json_escaped(stream, msg->static_intro);
   stream->print("\",\"scrolling_message\":\"");

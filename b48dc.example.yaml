@@ -1,15 +1,13 @@
 esphome:
   name: espington
-  platformio_options:
-    build_flags:
-      - -fexceptions
-      - -std=c++17
-      - -DESP_PLATFORM
-    build_unflags: -fno-exceptions
-    # PUT THE CSV FILE FROM THE REPO NEXT TO THE ESPHome device YAML config FILE AND IT SHOULD WORK.
-    board_build.partitions: "/config/esphome/b48_partitions.csv"
+  min_version: 2026.12.0
 esp32:
   board: esp32dev
+  flash_size: 4MB
+  # Copy b48c_partitions.csv from this repo next to this YAML file (in Home Assistant: /config/esphome/).
+  # It provides the "littlefs" data partition used for the SQLite message database.
+  # OTA updates cannot change the partition table: a device must be flashed over serial once with it.
+  partitions: b48c_partitions.csv
   framework:
     type: esp-idf
     version: recommended
@@ -31,9 +29,11 @@ web_server:
 api:
   encryption:
     key: !secret ota_key
-  services:
-    # Service to add a message to the display with simple duration-based classification
-    - service: add_display_message
+  # Required: the component registers its own HA actions (delete_persistent_message, wipe_database, ...)
+  custom_services: true
+  actions:
+    # Action to add a message to the display with simple duration-based classification
+    - action: add_display_message
       variables:
         priority: int
         duration: int

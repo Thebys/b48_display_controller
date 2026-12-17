@@ -4,6 +4,7 @@
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/application.h"
+#include <cinttypes>
 #include <cstring>
 #include <algorithm>
 #include <memory>
@@ -1154,7 +1155,7 @@ bool B48DisplayController::initialize_filesystem() {
   const esp_partition_t *storage_partition = esp_partition_get(it);
   esp_partition_iterator_release(it);
 
-  ESP_LOGI(TAG, "Found storage partition: label='%s', size=%u bytes (%.1f KB)", storage_partition->label,
+  ESP_LOGI(TAG, "Found storage partition: label='%s', size=%" PRIu32 " bytes (%.1f KB)", storage_partition->label,
            storage_partition->size, storage_partition->size / 1024.0f);
 
   // Configure ESP-IDF native LittleFS

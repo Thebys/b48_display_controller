@@ -5,6 +5,8 @@
 #include "esphome/components/api/api_server.h" // Required for register_service
 #include "esphome/components/api/custom_api_device.h" // For API service registration
 
+#include <cinttypes>
+
 namespace esphome {
 namespace b48_display_controller {
 
@@ -67,9 +69,9 @@ void B48HAIntegration::register_services_() {
 // --- Service Handlers ---
 
 void B48HAIntegration::handle_delete_message_service_(int32_t message_id) {
-  ESP_LOGD(TAG, "Service b48_delete_message called: message_id=%d", (int)message_id);
+  ESP_LOGD(TAG, "Service b48_delete_message called: message_id=%" PRId32, message_id);
   if (message_id <= 0) {
-    ESP_LOGW(TAG, "Delete message failed: Invalid message_id (%d).", message_id);
+    ESP_LOGW(TAG, "Delete message failed: Invalid message_id (%" PRId32 ").", message_id);
     return;
   }
 
@@ -77,10 +79,10 @@ void B48HAIntegration::handle_delete_message_service_(int32_t message_id) {
   bool success = parent_->delete_persistent_message(message_id);
 
   if (success) {
-    ESP_LOGI(TAG, "Persistent message %d deleted (marked inactive) successfully via HA service.", message_id);
+    ESP_LOGI(TAG, "Persistent message %" PRId32 " deleted (marked inactive) successfully via HA service.", message_id);
     // Parent's delete_persistent_message should handle updating the queue size sensor
   } else {
-    ESP_LOGE(TAG, "Failed to delete persistent message %d via HA service.", message_id);
+    ESP_LOGE(TAG, "Failed to delete persistent message %" PRId32 " via HA service.", message_id);
   }
 }
 
