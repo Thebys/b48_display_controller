@@ -205,67 +205,34 @@ bool B48DatabaseManager::initialize() {
   }
   // --- End Integrity Check ---
 
-  // --- Set Page Size ---
-  char *err_msg = nullptr;
-  const char *pragma_page_size = "PRAGMA page_size=512;";
-  rc = sqlite3_exec(this->db_, pragma_page_size, nullptr, nullptr, &err_msg);
-  if (rc != SQLITE_OK) {
-    // This might fail harmlessly if the DB already exists with a different page size.
-    ESP_LOGW(TAG, "Failed to set page_size=512: %s. This is expected if DB already exists.", err_msg);
-    sqlite3_free(err_msg);  // Free error message even on warning
-  } else {
-    ESP_LOGD(TAG, "Successfully executed PRAGMA page_size=512.");
+  // Connection settings (the durability model is described at the top of esp32-idf-sqlite3/esp32.c):
+  //  - journal_mode=MEMORY: SQLite's own in-memory rollback journal. LittleFS is copy-on-write and commits a
+  //    file atomically on fsync, so the single sync of the database file per transaction is an atomic commit.
+  //  - synchronous=EXTRA: sync the database file at every commit.
+  //  - locking_mode=EXCLUSIVE: one connection only, no file locking.
+  //  - temp_store=MEMORY: temporary tables and statement journals in RAM.
+  //  - cache_size=-16: 16 KiB page cache (the compiled-in default is 1 KiB, i.e. two pages).
+  //  - page_size=512 only applies to a newly created database.
+  static const char *const PRAGMAS[] = {
+      "PRAGMA page_size=512;",       "PRAGMA journal_mode=MEMORY;", "PRAGMA synchronous=EXTRA;",
+      "PRAGMA locking_mode=EXCLUSIVE;", "PRAGMA temp_store=MEMORY;",   "PRAGMA cache_size=-16;",
+  };
+  for (const char *pragma : PRAGMAS) {
+    char *err_msg = nullptr;
+    if (sqlite3_exec(this->db_, pragma, nullptr, nullptr, &err_msg) != SQLITE_OK) {
+      ESP_LOGW(TAG, "%s failed: %s", pragma, err_msg ? err_msg : "unknown error");
+      sqlite3_free(err_msg);
+    }
   }
-  // --- End Set Page Size ---
-
-  // --- Set Journal Mode and Synchronous for LittleFS ---
-  // LittleFS properly supports file operations that SQLite needs, unlike SPIFFS.
-  // Using DELETE mode provides crash recovery while avoiding WAL complexity on embedded systems.
-  const char *pragma_journal = "PRAGMA journal_mode=DELETE;";
-  rc = sqlite3_exec(this->db_, pragma_journal, nullptr, nullptr, &err_msg);
-  if (rc != SQLITE_OK) {
-    ESP_LOGW(TAG, "Failed to set journal_mode=DELETE: %s", err_msg);
-    sqlite3_free(err_msg);
-  } else {
-    ESP_LOGD(TAG, "Successfully set journal_mode=DELETE (LittleFS compatible with crash recovery).");
+  // Unknown or compiled-out pragmas are silently ignored by SQLite, so check the one durability depends on.
+  sqlite3_stmt *mode_stmt = nullptr;
+  if (sqlite3_prepare_v2(this->db_, "PRAGMA journal_mode;", -1, &mode_stmt, nullptr) == SQLITE_OK &&
+      sqlite3_step(mode_stmt) == SQLITE_ROW) {
+    const char *mode = reinterpret_cast<const char *>(sqlite3_column_text(mode_stmt, 0));
+    if (mode == nullptr || strcmp(mode, "memory") != 0)
+      ESP_LOGW(TAG, "journal_mode is '%s', expected 'memory'", mode ? mode : "null");
   }
-
-  // LittleFS supports fsync properly, EXTRA is even more aggressive than FULL
-  // EXTRA syncs the directory after each transaction in addition to the database file
-  // This is critical for ensuring data persists across power cycles on embedded systems
-  const char *pragma_sync = "PRAGMA synchronous=EXTRA;";
-  rc = sqlite3_exec(this->db_, pragma_sync, nullptr, nullptr, &err_msg);
-  if (rc != SQLITE_OK) {
-    ESP_LOGW(TAG, "Failed to set synchronous=EXTRA: %s", err_msg);
-    sqlite3_free(err_msg);
-  } else {
-    ESP_LOGD(TAG, "Successfully set synchronous=EXTRA.");
-  }
-
-  // Use exclusive locking since we have only one connection on embedded systems
-  const char *pragma_locking = "PRAGMA locking_mode=EXCLUSIVE;";
-  rc = sqlite3_exec(this->db_, pragma_locking, nullptr, nullptr, &err_msg);
-  if (rc != SQLITE_OK) {
-    ESP_LOGW(TAG, "Failed to set locking_mode=EXCLUSIVE: %s", err_msg);
-    sqlite3_free(err_msg);
-  } else {
-    ESP_LOGD(TAG, "Successfully set locking_mode=EXCLUSIVE.");
-  }
-
-  // Set temp_store to MEMORY to reduce flash writes for temporary tables
-  const char *pragma_temp = "PRAGMA temp_store=MEMORY;";
-  rc = sqlite3_exec(this->db_, pragma_temp, nullptr, nullptr, &err_msg);
-  if (rc != SQLITE_OK) {
-    ESP_LOGW(TAG, "Failed to set temp_store=MEMORY: %s", err_msg);
-    sqlite3_free(err_msg);
-  } else {
-    ESP_LOGD(TAG, "Successfully set temp_store=MEMORY.");
-  }
-  // --- End Journal/Sync Settings ---
-
-  // Reset watchdog after setting page size
-  yield();
-  esp_task_wdt_reset();
+  sqlite3_finalize(mode_stmt);
 
   if (!check_and_create_schema()) {
     ESP_LOGE(TAG, "Failed to verify or create database schema.");
