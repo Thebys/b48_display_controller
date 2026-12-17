@@ -150,26 +150,20 @@ void B48DisplayController::loop() {
   // Update current time using standard C time
   this->current_time_ = time(nullptr);
 
-  // If state machine is paused, only handle HA queue updates and essential checks.
-  if (this->state_machine_paused_.load()) {
-    // Check for pending refresh from callbacks (still important for HA updates)
-    if (this->pending_message_cache_refresh_.exchange(false)) {
-      this->refresh_message_cache(); // This also calls update_ha_queue_size()
-    }
-    // Feed watchdog at end of loop to prevent timeout
-    yield();
-    esp_task_wdt_reset();
-    return; // Skip main state machine logic
+  if (this->restart_requested_.exchange(false)) {
+    ESP_LOGW(TAG, "Restart requested via web API");
+    App.safe_reboot();
   }
 
-  // Check for pending refresh from callbacks
+  // Web UI modifications and cache refreshes are handled even while the state machine is paused
+  this->process_pending_web_operations();
   if (this->pending_message_cache_refresh_.exchange(false)) {
     this->refresh_message_cache();
-    update_ha_queue_size();
   }
 
-  // Process any pending web operations (deferred from httpd to avoid stack overflow)
-  this->process_pending_web_operations();
+  if (this->state_machine_paused_.load()) {
+    return;  // Skip the display state machine
+  }
 
   // Check for emergency messages first
   check_for_emergency_messages();
@@ -250,114 +244,80 @@ void B48DisplayController::dump_config() {
   ESP_LOGCONFIG(TAG, "  Ephemeral Messages (in RAM): %d", this->ephemeral_messages_.size());
 }
 
-// --- Public Methods Called by HA Integration ---
+// --- Message management (main loop only) ---
+
+// Input limits. The display shows at most 15 bytes of intro/hint and ~230 encoded bytes of scrolling text (the
+// protocol truncates when sending); these limits only keep the database and RAM bounded against oversized input.
+static constexpr size_t MAX_SHORT_TEXT_BYTES = 64;
+static constexpr size_t MAX_MESSAGE_TEXT_BYTES = 512;
+static constexpr int MAX_DURATION_SECONDS = 365 * 24 * 3600;  // Longer durations are stored as permanent
+
+/// Cuts text to at most max_bytes without splitting a UTF-8 sequence.
+static std::string truncate_utf8(const std::string &text, size_t max_bytes) {
+  if (text.size() <= max_bytes)
+    return text;
+  size_t cut = max_bytes;
+  while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80)
+    cut--;
+  return text.substr(0, cut);
+}
+
+/// Clamps the numeric fields to what the IBIS protocol can carry (3 digits) and bounds the texts.
+static void normalize_message_fields(int &priority, int &line_number, int &tarif_zone, std::string &static_intro,
+                                     std::string &scrolling_message, std::string &next_message_hint) {
+  priority = std::clamp(priority, 0, 100);
+  line_number = std::clamp(line_number, 0, 999);
+  tarif_zone = std::clamp(tarif_zone, 0, 999);
+  static_intro = truncate_utf8(B48DatabaseManager::sanitize_for_database_storage(static_intro), MAX_SHORT_TEXT_BYTES);
+  scrolling_message =
+      truncate_utf8(B48DatabaseManager::sanitize_for_database_storage(scrolling_message), MAX_MESSAGE_TEXT_BYTES);
+  next_message_hint =
+      truncate_utf8(B48DatabaseManager::sanitize_for_database_storage(next_message_hint), MAX_SHORT_TEXT_BYTES);
+}
 
 bool B48DisplayController::add_message(int priority, int line_number, int tarif_zone, const std::string &static_intro,
                                        const std::string &scrolling_message, const std::string &next_message_hint,
                                        int duration_seconds, const std::string &source_info, bool check_duplicates) {
-  bool success = false;
-  // Determine if the message is ephemeral or persistent based on duration
-  if (duration_seconds > 0 && duration_seconds < EPHEMERAL_DURATION_THRESHOLD_SECONDS) {
-    // --- Handle Ephemeral Message (Not saved to DB) ---
-    // Store raw text - encoding will happen at display time
-    std::string safe_static_intro = B48DatabaseManager::sanitize_for_database_storage(static_intro);
-    std::string safe_scrolling_message = B48DatabaseManager::sanitize_for_database_storage(scrolling_message);
-    std::string safe_next_message_hint = B48DatabaseManager::sanitize_for_database_storage(next_message_hint);
+  std::string intro = static_intro, text = scrolling_message, hint = next_message_hint;
+  normalize_message_fields(priority, line_number, tarif_zone, intro, text, hint);
+  if (text.empty()) {
+    ESP_LOGW(TAG, "Ignoring message with empty scrolling text");
+    return false;
+  }
 
-    ESP_LOGD(TAG, "Adding ephemeral message (duration %ds < %ds): %s%s (len=%zu)", duration_seconds,
-             EPHEMERAL_DURATION_THRESHOLD_SECONDS, safe_scrolling_message.substr(0, 30).c_str(),
-             safe_scrolling_message.length() > 30 ? "..." : "", safe_scrolling_message.length());
+  // Short durations are ephemeral (RAM only). Without a database every message is ephemeral.
+  bool ephemeral = duration_seconds > 0 && duration_seconds < EPHEMERAL_DURATION_THRESHOLD_SECONDS;
+  if (!ephemeral && !this->db_manager_) {
+    ESP_LOGW(TAG, "No database, keeping message in RAM only");
+    ephemeral = true;
+    if (duration_seconds <= 0)
+      duration_seconds = EPHEMERAL_DURATION_THRESHOLD_SECONDS;
+  }
 
-    // Log if there were Unicode punctuation characters that were converted to ASCII
-    if (safe_scrolling_message != scrolling_message) {
-        ESP_LOGD(TAG, "Ephemeral message contained Unicode punctuation, converted to ASCII: '%s%s' -> '%s%s'",
-                 scrolling_message.substr(0, 30).c_str(), scrolling_message.length() > 30 ? "..." : "",
-                 safe_scrolling_message.substr(0, 30).c_str(), safe_scrolling_message.length() > 30 ? "..." : "");
-    }
-
-    auto msg = std::make_shared<MessageEntry>();
-    msg->message_id = -1;  // Ephemeral messages don't have a DB ID
-    msg->priority = priority;
-    msg->line_number = line_number;
-    msg->tarif_zone = tarif_zone;
-    msg->static_intro = safe_static_intro;
-    msg->scrolling_message = safe_scrolling_message;
-    msg->next_message_hint = safe_next_message_hint;
-    msg->expiry_time = time(nullptr) + duration_seconds;  // Set TTL based on current time
-    msg->last_display_time = 0;                           // Use correct member name
-    msg->is_ephemeral = true;                             // Mark as ephemeral
-
+  if (ephemeral) {
+    auto msg = std::make_shared<MessageEntry>(-1, line_number, tarif_zone, intro, text, hint, priority, true);
+    msg->expiry_time = time(nullptr) + duration_seconds;
     {
       std::lock_guard<std::mutex> lock(this->message_mutex_);
       this->ephemeral_messages_.push_back(msg);
-      // Sort by descending priority while still holding the lock
-      std::sort(this->ephemeral_messages_.begin(), this->ephemeral_messages_.end(),
-                [](const std::shared_ptr<MessageEntry> &a, const std::shared_ptr<MessageEntry> &b) {
-                  return a->priority > b->priority;
-                });
-      ESP_LOGD(TAG, "Ephemeral message added to RAM queue. Current ephemeral count: %d",
-               this->ephemeral_messages_.size());
+      std::stable_sort(this->ephemeral_messages_.begin(), this->ephemeral_messages_.end(),
+                       [](const auto &a, const auto &b) { return a->priority > b->priority; });
     }
-
-    // If the message is above emergency threshold, force transition to display message
-    if (priority >= this->emergency_priority_threshold_) {
+    ESP_LOGI(TAG, "Added ephemeral message for %ds (prio %d): %.30s", duration_seconds, priority, text.c_str());
+    if (priority >= this->emergency_priority_threshold_)
       this->should_interrupt_ = true;
-    }
-
-    success = true;
-  } else {
-    // --- Handle Persistent Message (Saved to DB) ---
-    if (duration_seconds == 0) {
-        ESP_LOGD(TAG, "Adding permanent persistent message (duration 0s): %s%s (len=%zu)",
-                 scrolling_message.substr(0, 30).c_str(),
-                 scrolling_message.length() > 30 ? "..." : "", scrolling_message.length());
-    } else if (duration_seconds < 0) {
-        // This case should ideally be sanitized earlier or indicate an issue.
-        // For now, log it clearly; database layer might treat negative as permanent or apply default.
-        ESP_LOGD(TAG, "Adding persistent message (invalid negative duration %ds, will be treated as persistent): %s%s (len=%zu)",
-                 duration_seconds, scrolling_message.substr(0, 30).c_str(),
-                 scrolling_message.length() > 30 ? "..." : "", scrolling_message.length());
-    } else { // duration_seconds >= EPHEMERAL_DURATION_THRESHOLD_SECONDS
-        ESP_LOGD(TAG, "Adding long-duration persistent message (duration %ds >= %ds threshold): %s%s (len=%zu)",
-                 duration_seconds, EPHEMERAL_DURATION_THRESHOLD_SECONDS,
-                 scrolling_message.substr(0, 30).c_str(),
-                 scrolling_message.length() > 30 ? "..." : "", scrolling_message.length());
-    }
-
-    if (!this->db_manager_) {
-      ESP_LOGW(TAG, "Database manager is not initialized - converting to ephemeral message");
-
-      // If database is not available, convert to ephemeral message with requested duration
-      // or a default duration if persistent (0 or negative)
-      int ephemeral_duration = (duration_seconds > 0)
-                                   ? duration_seconds
-                                   : EPHEMERAL_DURATION_THRESHOLD_SECONDS;  // Default 10 min for persistent
-
-      return add_message(priority, line_number, tarif_zone, static_intro, scrolling_message, next_message_hint,
-                         ephemeral_duration, source_info, false);
-    }
-
-    // Ensure duration is valid (set to 0 for permanent if > 1 year)
-    int actual_duration = duration_seconds;
-    if (actual_duration > 31536000) {  // 1 year in seconds
-      ESP_LOGW(TAG, "Duration %d exceeds maximum (1 year), setting message to permanent (duration 0)",
-               duration_seconds);
-      actual_duration = 0;  // Set to 0 for permanent instead of capping
-    }
-
-    // Call the database manager to add the message
-    bool success = this->db_manager_->add_persistent_message(
-        priority, line_number, tarif_zone, static_intro, scrolling_message, next_message_hint,
-        actual_duration,  // Use potentially capped duration
-        source_info.empty() ? "Persistent" : source_info, check_duplicates);
-
-    if (success) {
-      ESP_LOGI(TAG, "Successfully added message to database. Triggering cache refresh.");
-      this->pending_message_cache_refresh_.store(true);
-    } else {
-      ESP_LOGE(TAG, "Failed to add message to database.");
-    }
+    this->update_ha_queue_size();
+    return true;
   }
+
+  if (duration_seconds < 0 || duration_seconds > MAX_DURATION_SECONDS)
+    duration_seconds = 0;  // Permanent
+  bool success = this->db_manager_->add_persistent_message(priority, line_number, tarif_zone, intro, text, hint,
+                                                           duration_seconds,
+                                                           source_info.empty() ? "Persistent" : source_info,
+                                                           check_duplicates);
+  if (success)
+    this->pending_message_cache_refresh_.store(true);
   return success;
 }
 
@@ -366,23 +326,23 @@ bool B48DisplayController::update_message(int message_id, int priority, bool is_
                                           const std::string &scrolling_message, const std::string &next_message_hint,
                                           int duration_seconds, const std::string &source_info) {
   if (!this->db_manager_) {
-    ESP_LOGE(TAG, "Database manager is not initialized for update_persistent_message");
+    ESP_LOGE(TAG, "No database, cannot update message %d", message_id);
     return false;
   }
-
-  ESP_LOGD(TAG, "Updating persistent message with ID %d: %s%s (len=%zu)", message_id,
-           scrolling_message.substr(0, 30).c_str(), scrolling_message.length() > 30 ? "..." : "",
-           scrolling_message.length());
-
-  // Call the database manager to update the message
-  bool success = this->db_manager_->update_persistent_message(message_id, priority, is_enabled, line_number, tarif_zone,
-                                                              static_intro, scrolling_message, next_message_hint,
-                                                              duration_seconds, source_info);
-
-  if (success) {
-    this->pending_message_cache_refresh_.store(true);
+  std::string intro = static_intro, text = scrolling_message, hint = next_message_hint;
+  normalize_message_fields(priority, line_number, tarif_zone, intro, text, hint);
+  if (text.empty()) {
+    ESP_LOGW(TAG, "Ignoring update of message %d with empty scrolling text", message_id);
+    return false;
   }
+  if (duration_seconds < 0 || duration_seconds > MAX_DURATION_SECONDS)
+    duration_seconds = 0;
 
+  bool success = this->db_manager_->update_persistent_message(message_id, priority, is_enabled, line_number,
+                                                              tarif_zone, intro, text, hint, duration_seconds,
+                                                              source_info);
+  if (success)
+    this->pending_message_cache_refresh_.store(true);
   return success;
 }
 
@@ -401,102 +361,50 @@ bool B48DisplayController::delete_persistent_message(int message_id) {
   return success;
 }
 
-bool B48DisplayController::clear_all_messages() {
-  if (!this->db_manager_) {
-    ESP_LOGE(TAG, "Database manager is not initialized for clear_all_messages");
+// --- Web handler interface (called from the httpd task) ---
+
+bool B48DisplayController::enqueue_web_operation(WebOperation op) {
+  std::lock_guard<std::mutex> lock(this->message_mutex_);
+  if (this->pending_web_ops_.size() >= MAX_PENDING_WEB_OPERATIONS) {
+    ESP_LOGW(TAG, "Web operation queue full, rejecting request");
     return false;
   }
+  this->pending_web_ops_.push_back(std::move(op));
+  return true;
+}
 
-  ESP_LOGI(TAG, "Clearing all messages from database");
-  bool success = this->db_manager_->clear_all_messages();
+std::vector<std::shared_ptr<MessageEntry>> B48DisplayController::get_persistent_messages_snapshot() {
+  std::lock_guard<std::mutex> lock(this->message_mutex_);
+  return this->persistent_messages_;
+}
 
-  if (success) {
-    // Also clear ephemeral messages
+// Runs in the main loop. Takes one operation at a time out of the queue and executes it WITHOUT holding
+// message_mutex_: add_message() and friends lock it themselves (std::mutex is not recursive).
+void B48DisplayController::process_pending_web_operations() {
+  while (true) {
+    WebOperation op;
     {
       std::lock_guard<std::mutex> lock(this->message_mutex_);
-      this->ephemeral_messages_.clear();
+      if (this->pending_web_ops_.empty())
+        return;
+      op = std::move(this->pending_web_ops_.front());
+      this->pending_web_ops_.pop_front();
     }
-    this->pending_message_cache_refresh_.store(true);
+
+    switch (op.type) {
+      case WebOperation::CREATE:
+        this->add_message(op.priority, op.line_number, op.tarif_zone, op.static_intro, op.scrolling_message,
+                          op.next_message_hint, op.duration_seconds, "WebUI", false);
+        break;
+      case WebOperation::UPDATE:
+        this->update_message(op.message_id, op.priority, true, op.line_number, op.tarif_zone, op.static_intro,
+                             op.scrolling_message, op.next_message_hint, op.duration_seconds, "WebUI");
+        break;
+      case WebOperation::DELETE:
+        this->delete_persistent_message(op.message_id);
+        break;
+    }
   }
-
-  return success;
-}
-
-// --- Deferred web operations (to avoid httpd stack overflow) ---
-
-void B48DisplayController::schedule_add_message(int priority, int line_number, int tarif_zone,
-                                                 const std::string &static_intro, const std::string &scrolling_message,
-                                                 const std::string &next_message_hint, int duration_seconds) {
-  ESP_LOGD(TAG, "Scheduling add_message operation for main loop");
-  this->pending_web_op_.type = PendingWebOperation::CREATE;
-  this->pending_web_op_.priority = priority;
-  this->pending_web_op_.line_number = line_number;
-  this->pending_web_op_.tarif_zone = tarif_zone;
-  this->pending_web_op_.static_intro = static_intro;
-  this->pending_web_op_.scrolling_message = scrolling_message;
-  this->pending_web_op_.next_message_hint = next_message_hint;
-  this->pending_web_op_.duration_seconds = duration_seconds;
-  this->has_pending_web_op_.store(true);
-}
-
-void B48DisplayController::schedule_update_message(int message_id, int priority, int line_number, int tarif_zone,
-                                                    const std::string &static_intro, const std::string &scrolling_message,
-                                                    const std::string &next_message_hint, int duration_seconds) {
-  ESP_LOGD(TAG, "Scheduling update_message operation for main loop (ID: %d)", message_id);
-  this->pending_web_op_.type = PendingWebOperation::UPDATE;
-  this->pending_web_op_.message_id = message_id;
-  this->pending_web_op_.priority = priority;
-  this->pending_web_op_.line_number = line_number;
-  this->pending_web_op_.tarif_zone = tarif_zone;
-  this->pending_web_op_.static_intro = static_intro;
-  this->pending_web_op_.scrolling_message = scrolling_message;
-  this->pending_web_op_.next_message_hint = next_message_hint;
-  this->pending_web_op_.duration_seconds = duration_seconds;
-  this->has_pending_web_op_.store(true);
-}
-
-void B48DisplayController::schedule_delete_message(int message_id) {
-  ESP_LOGD(TAG, "Scheduling delete_message operation for main loop (ID: %d)", message_id);
-  this->pending_web_op_.type = PendingWebOperation::DELETE;
-  this->pending_web_op_.message_id = message_id;
-  this->has_pending_web_op_.store(true);
-}
-
-void B48DisplayController::process_pending_web_operations() {
-  if (!this->has_pending_web_op_.exchange(false)) {
-    return;  // No pending operation
-  }
-
-  ESP_LOGI(TAG, "Processing pending web operation type: %d", static_cast<int>(this->pending_web_op_.type));
-
-  // Take the mutex to prevent concurrent SQLite access with httpd task
-  std::lock_guard<std::mutex> lock(this->message_mutex_);
-
-  switch (this->pending_web_op_.type) {
-    case PendingWebOperation::CREATE:
-      this->add_message(this->pending_web_op_.priority, this->pending_web_op_.line_number,
-                        this->pending_web_op_.tarif_zone, this->pending_web_op_.static_intro,
-                        this->pending_web_op_.scrolling_message, this->pending_web_op_.next_message_hint,
-                        this->pending_web_op_.duration_seconds, "WebUI", false);
-      break;
-
-    case PendingWebOperation::UPDATE:
-      this->update_message(this->pending_web_op_.message_id, this->pending_web_op_.priority, true,
-                           this->pending_web_op_.line_number, this->pending_web_op_.tarif_zone,
-                           this->pending_web_op_.static_intro, this->pending_web_op_.scrolling_message,
-                           this->pending_web_op_.next_message_hint, this->pending_web_op_.duration_seconds, "WebUI");
-      break;
-
-    case PendingWebOperation::DELETE:
-      this->delete_persistent_message(this->pending_web_op_.message_id);
-      break;
-
-    default:
-      break;
-  }
-
-  // Clear the operation
-  this->pending_web_op_.type = PendingWebOperation::NONE;
 }
 
 // New method to wipe and reinitialize the database and clear RAM cache
@@ -556,25 +464,13 @@ bool B48DisplayController::refresh_message_cache() {
     return false;
   }
 
-  // Must hold mutex during database query to prevent concurrent SQLite access
-  // from httpd task (web handler also uses this mutex for DB operations)
-  std::lock_guard<std::mutex> lock(this->message_mutex_);
-
-  ESP_LOGD(TAG, "Querying persistent messages from database...");
+  // The database is only accessed from the main loop; the mutex only guards swapping the cache.
   auto new_persistent = this->db_manager_->get_active_persistent_messages();
-  ESP_LOGD(TAG, "Database returned %d persistent messages", new_persistent.size());
-
-  // Update the cache (already under lock)
-  this->persistent_messages_ = std::move(new_persistent);
-
-  // Update HA sensor with new queue size (must release lock first to avoid deadlock)
-  // Note: update_ha_queue_size takes the lock internally, but we're already holding it
-  // So we need to call the sensor publish directly without taking another lock
-  int total_messages = this->persistent_messages_.size() + this->ephemeral_messages_.size();
-  if (this->ha_integration_) {
-    this->ha_integration_->publish_queue_size(total_messages);
+  {
+    std::lock_guard<std::mutex> lock(this->message_mutex_);
+    this->persistent_messages_ = std::move(new_persistent);
   }
-
+  this->update_ha_queue_size();
   return true;
 }
 
@@ -1433,11 +1329,6 @@ bool B48DisplayController::purge_disabled_messages() {
     ESP_LOGE(TAG, "Database manager not available, cannot purge messages");
     return false;
   }
-
-  // Lock the mutex to prevent concurrent SQLite access from the httpd task.
-  // SQLITE_THREADSAFE=0 means SQLite has no internal mutexes — all access
-  // to the same db handle must be serialized externally.
-  std::lock_guard<std::mutex> lock(this->message_mutex_);
 
   int purged_count = this->db_manager_->purge_disabled_messages();
 

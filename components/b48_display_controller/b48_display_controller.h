@@ -6,7 +6,7 @@
 #include <vector>
 #include <string>
 #include <ctime>
-#include <queue>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -110,7 +110,6 @@ class B48DisplayController : public Component {
   bool delete_persistent_message(int message_id);
 
   // --- Public methods called by HA Integration Layer ---
-  B48DatabaseManager *get_database_manager() { return db_manager_.get(); }
   bool wipe_and_reinitialize_database();
   void dump_database_for_diagnostics();
 
@@ -169,61 +168,39 @@ class B48DisplayController : public Component {
   bool is_state_machine_paused() const;
 
   /**
-   * @brief Get the message mutex for thread-safe database access.
-   * Use this to synchronize access from web server thread.
-   * @return Reference to the message mutex.
-   */
-  std::mutex &get_message_mutex() { return this->message_mutex_; }
-
-  /**
    * @brief Trigger a refresh of the message cache from database.
-   * Call this after modifying messages via web UI or other external sources.
+   * Thread-safe: only sets a flag, the refresh runs in the main loop.
    */
   void trigger_cache_refresh() { this->pending_message_cache_refresh_.store(true); }
 
-  /**
-   * @brief Clear all messages from database and cache.
-   * @return true if successful, false otherwise.
-   */
-  bool clear_all_messages();
+  // --- Interface for the web handler (runs in the httpd task) ---
+  //
+  // Threading invariant: the SQLite database (SQLITE_THREADSAFE=0) is only ever touched from the main loop task.
+  // The web handler never calls the database: it reads a snapshot of the message cache and queues modifications,
+  // which the main loop executes. message_mutex_ guards only the in-RAM caches and the operation queue.
 
-  // --- Deferred operations for web handler (to avoid stack overflow in httpd task) ---
-  struct PendingWebOperation {
-    enum Type { NONE, CREATE, UPDATE, DELETE } type = NONE;
-    int message_id = 0;
-    int priority = 50;
-    int line_number = 0;
-    int tarif_zone = 0;
-    int duration_seconds = 0;
+  /// A message modification requested by the web UI, executed later in the main loop.
+  struct WebOperation {
+    enum Type { CREATE, UPDATE, DELETE } type{CREATE};
+    int message_id{0};
+    int priority{50};
+    int line_number{0};
+    int tarif_zone{0};
+    int duration_seconds{0};
     std::string static_intro;
     std::string scrolling_message;
     std::string next_message_hint;
   };
+  static constexpr size_t MAX_PENDING_WEB_OPERATIONS = 8;
 
-  /**
-   * @brief Schedule a message creation to be processed in main loop.
-   * This avoids stack overflow in the httpd task.
-   */
-  void schedule_add_message(int priority, int line_number, int tarif_zone, const std::string &static_intro,
-                            const std::string &scrolling_message, const std::string &next_message_hint,
-                            int duration_seconds);
+  /// Thread-safe. Returns false when the queue is full (the request should be retried later).
+  bool enqueue_web_operation(WebOperation op);
 
-  /**
-   * @brief Schedule a message update to be processed in main loop.
-   */
-  void schedule_update_message(int message_id, int priority, int line_number, int tarif_zone,
-                               const std::string &static_intro, const std::string &scrolling_message,
-                               const std::string &next_message_hint, int duration_seconds);
+  /// Thread-safe copy of the active persistent messages as last loaded from the database.
+  std::vector<std::shared_ptr<MessageEntry>> get_persistent_messages_snapshot();
 
-  /**
-   * @brief Schedule a message deletion to be processed in main loop.
-   */
-  void schedule_delete_message(int message_id);
-
-  /**
-   * @brief Process any pending web operations. Called from loop().
-   */
-  void process_pending_web_operations();
+  /// Thread-safe. Reboots the device from the main loop (after the HTTP response has been sent).
+  void request_restart() { this->restart_requested_.store(true); }
 
  protected:
   // Database methods
@@ -344,9 +321,10 @@ class B48DisplayController : public Component {
   // Helper to schedule refresh of message cache on loopTask
   std::atomic<bool> pending_message_cache_refresh_{false};
 
-  // Pending web operation (processed in main loop to avoid httpd stack overflow)
-  PendingWebOperation pending_web_op_;
-  std::atomic<bool> has_pending_web_op_{false};
+  // Web UI modifications waiting for the main loop (guarded by message_mutex_)
+  std::deque<WebOperation> pending_web_ops_;
+  void process_pending_web_operations();
+  std::atomic<bool> restart_requested_{false};
 
   bool first_cycle_in_state_{true};
 

@@ -1,152 +1,118 @@
 #include "b48_web_handler.h"
 #ifdef USE_B48_WEB_UI
 
-#include "b48_display_controller.h"
-#include "b48_database_manager.h"
 #include "b48_web_index.h"
-#include "esphome/core/log.h"
 #include "esphome/core/application.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/log.h"
 
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
-#include <mutex>
 
 namespace esphome {
 namespace b48_display_controller {
 
 static const char *const TAG = "b48c.web";
+static const char *const UI_PATH = "/b48";
+static const char *const API_PREFIX = "/b48/api/v1";
 
-// API base path
-static const char *const API_BASE = "/b48/api/v1";
+using WebOperation = B48DisplayController::WebOperation;
 
-void B48WebHandler::setup() {
-  ESP_LOGCONFIG(TAG, "Setting up B48 Web Handler...");
-  this->base_->init();
-  this->base_->add_handler(this);
-  ESP_LOGI(TAG, "B48 Web Handler registered at /b48/");
+/// Parses a positive decimal message ID; returns -1 when the text is not one.
+static int parse_message_id(const std::string &text) {
+  if (text.empty() || text.size() > 9)
+    return -1;
+  for (char c : text) {
+    if (c < '0' || c > '9')
+      return -1;
+  }
+  int id = atoi(text.c_str());
+  return id > 0 ? id : -1;
 }
 
-float B48WebHandler::get_setup_priority() const {
-  // After WiFi, similar to prometheus handler
-  return setup_priority::WIFI - 1.0f;
+static int int_arg(AsyncWebServerRequest *request, const char *name, int default_value) {
+  return request->hasArg(name) ? atoi(request->arg(name).c_str()) : default_value;
+}
+
+void B48WebHandler::setup() {
+  this->base_->init();
+  this->base_->add_handler(this);
 }
 
 bool B48WebHandler::canHandle(AsyncWebServerRequest *request) const {
-  // Handle all requests starting with /b48/
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   StringRef url = request->url_to(url_buf);
-  return url.starts_with("/b48/") || url == "/b48";
+  return url == UI_PATH || url.starts_with("/b48/");
 }
 
 void B48WebHandler::handleRequest(AsyncWebServerRequest *request) {
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   std::string url = request->url_to(url_buf).str();
-  int method = request->method();
+  if (url.size() > 1 && url.back() == '/')
+    url.pop_back();  // Accept a trailing slash everywhere
+  const bool is_get = request->method() == HTTP_GET;
+  const bool is_post = request->method() == HTTP_POST;
+  ESP_LOGV(TAG, "%s %s", is_get ? "GET" : "POST", url.c_str());
 
-  ESP_LOGD(TAG, "Request: method=%d url=%s", method, url.c_str());
-
-  // Admin UI (HTML)
-  if ((url == "/b48" || url == "/b48/") && method == HTTP_GET) {
-    this->handle_index(request);
-    return;
-  }
-
-  // API: Status endpoint
-  if (url == std::string(API_BASE) + "/status" && method == HTTP_GET) {
-    this->handle_api_status(request);
-    return;
-  }
-
-  // API: Refresh cache endpoint (POST)
-  if ((url == std::string(API_BASE) + "/refresh" || url == std::string(API_BASE) + "/refresh/") && method == HTTP_POST) {
-    this->handle_api_refresh(request);
-    return;
-  }
-
-  // API: Restart device endpoint (POST)
-  if ((url == std::string(API_BASE) + "/restart" || url == std::string(API_BASE) + "/restart/") && method == HTTP_POST) {
-    this->handle_api_restart(request);
-    return;
-  }
-
-  // API: Messages collection endpoints
-  // Note: ESP-IDF web server only supports GET/POST/OPTIONS, so we use POST for all modifications:
-  // - POST /messages = create new message
-  // - POST /messages/{id} = update message
-  // - POST /messages/{id}/delete = delete message
-  std::string messages_base = std::string(API_BASE) + "/messages";
-
-  if (url == messages_base || url == messages_base + "/") {
-    if (method == HTTP_GET) {
-      this->handle_api_messages_list(request);
-      return;
-    } else if (method == HTTP_POST) {
-      this->handle_api_messages_create(request);
-      return;
+  if (url == UI_PATH) {
+    if (is_get) {
+      this->handle_index_(request);
     } else {
-      this->send_json_error(request, 405, "Method not allowed");
-      return;
+      send_json_error_(request, 400, "Method not allowed");
     }
+    return;
   }
 
-  // API: Single message endpoints (/b48/api/v1/messages/{id} or /messages/{id}/delete)
-  if (url.rfind(messages_base + "/", 0) == 0 && url.length() > messages_base.length() + 1) {
-    // Check for /messages/{id}/delete pattern
-    std::string suffix = url.substr(messages_base.length() + 1);
-    size_t slash_pos = suffix.find('/');
+  const size_t prefix_len = strlen(API_PREFIX);
+  if (url.compare(0, prefix_len, API_PREFIX) != 0) {
+    send_json_error_(request, 404, "Not found");
+    return;
+  }
+  const std::string path = url.substr(prefix_len);  // e.g. "/status", "/messages/12/delete"
 
-    if (slash_pos != std::string::npos) {
-      // Has another slash - check for /delete suffix
-      std::string id_str = suffix.substr(0, slash_pos);
-      std::string action = suffix.substr(slash_pos + 1);
-
-      // Remove trailing slash from action if present
-      if (!action.empty() && action.back() == '/') {
-        action.pop_back();
-      }
-
-      int message_id = atoi(id_str.c_str());
-      if (message_id <= 0) {
-        this->send_json_error(request, 400, "Invalid message ID");
-        return;
-      }
-
-      if (action == "delete" && method == HTTP_POST) {
-        this->handle_api_messages_delete(request, message_id);
-        return;
-      }
-
-      this->send_json_error(request, 404, "Unknown action");
-      return;
+  if (path == "/status" && is_get) {
+    this->handle_status_(request);
+  } else if (path == "/refresh" && is_post) {
+    this->controller_->trigger_cache_refresh();
+    send_json_success_(request, "Cache refresh triggered");
+  } else if (path == "/restart" && is_post) {
+    send_json_success_(request, "Device restarting...");
+    this->controller_->request_restart();  // Executed by the main loop after this response is sent
+  } else if (path == "/messages") {
+    if (is_get) {
+      this->handle_messages_list_(request);
+    } else if (is_post) {
+      this->handle_message_write_(request, WebOperation::CREATE, 0);
+    } else {
+      send_json_error_(request, 400, "Method not allowed");
     }
-
-    // Simple /messages/{id} pattern
-    int message_id = this->extract_message_id_from_url(url);
+  } else if (path.compare(0, 10, "/messages/") == 0) {
+    std::string id_text = path.substr(10);
+    std::string action;
+    size_t slash = id_text.find('/');
+    if (slash != std::string::npos) {
+      action = id_text.substr(slash + 1);
+      id_text.resize(slash);
+    }
+    int message_id = parse_message_id(id_text);
     if (message_id < 0) {
-      this->send_json_error(request, 400, "Invalid message ID");
-      return;
-    }
-
-    if (method == HTTP_GET) {
-      this->handle_api_messages_get(request, message_id);
-      return;
-    } else if (method == HTTP_POST) {
-      // POST to /messages/{id} = update
-      this->handle_api_messages_update(request, message_id);
-      return;
+      send_json_error_(request, 400, "Invalid message ID");
+    } else if (action.empty() && is_get) {
+      this->handle_message_get_(request, message_id);
+    } else if (action.empty() && is_post) {
+      this->handle_message_write_(request, WebOperation::UPDATE, message_id);
+    } else if (action == "delete" && is_post) {
+      this->handle_message_write_(request, WebOperation::DELETE, message_id);
     } else {
-      this->send_json_error(request, 405, "Method not allowed");
-      return;
+      send_json_error_(request, 404, "Unknown action");
     }
+  } else {
+    send_json_error_(request, 404, "Not found");
   }
-
-  // 404 for unrecognized paths
-  this->send_json_error(request, 404, "Not found");
 }
 
-void B48WebHandler::handle_index(AsyncWebServerRequest *request) {
-  // Serve gzipped HTML from embedded data
-  // Use beginResponse (not beginResponse_P which is Arduino-specific)
+void B48WebHandler::handle_index_(AsyncWebServerRequest *request) {
   AsyncWebServerResponse *response =
       request->beginResponse(200, "text/html", B48_WEB_INDEX_HTML, B48_WEB_INDEX_HTML_SIZE);
   response->addHeader("Content-Encoding", "gzip");
@@ -154,291 +120,122 @@ void B48WebHandler::handle_index(AsyncWebServerRequest *request) {
   request->send(response);
 }
 
-void B48WebHandler::handle_api_status(AsyncWebServerRequest *request) {
-  if (this->controller_ == nullptr) {
-    this->send_json_error(request, 500, "Controller not initialized");
-    return;
-  }
-
-  std::lock_guard<std::mutex> lock(this->controller_->get_message_mutex());
-  auto *db = this->controller_->get_database_manager();
-  if (db == nullptr) {
-    this->send_json_error(request, 500, "Database not initialized");
-    return;
-  }
-
-  int count = db->get_message_count();
-  uint32_t uptime = millis() / 1000;
-
-  // Integers must go through printf: AsyncResponseStream::print() has no integer overload and
-  // would silently pick print(float), producing "8.000000".
+void B48WebHandler::handle_status_(AsyncWebServerRequest *request) {
+  // Note: AsyncResponseStream::print() has no integer overload (it would pick print(float), giving "8.000000"),
+  // so all numbers go through printf.
   AsyncResponseStream *stream = request->beginResponseStream("application/json");
-  stream->printf("{\"message_count\":%d,\"uptime_seconds\":%" PRIu32, count, uptime);
-  stream->print(",\"device_name\":\"");
-  stream->print(App.get_name().c_str());
-  stream->print("\"}");
+  stream->printf("{\"message_count\":%u,\"uptime_seconds\":%" PRIu32 ",\"device_name\":",
+                 static_cast<unsigned>(this->controller_->get_persistent_messages_snapshot().size()), millis() / 1000);
+  write_json_string_(stream, App.get_name().str());
+  stream->print("}");
   request->send(stream);
 }
 
-void B48WebHandler::handle_api_messages_list(AsyncWebServerRequest *request) {
-  if (this->controller_ == nullptr) {
-    this->send_json_error(request, 500, "Controller not initialized");
-    return;
-  }
-
-  std::lock_guard<std::mutex> lock(this->controller_->get_message_mutex());
-  auto *db = this->controller_->get_database_manager();
-  if (db == nullptr) {
-    this->send_json_error(request, 500, "Database not initialized");
-    return;
-  }
-
-  auto messages = db->get_active_persistent_messages();
-
+void B48WebHandler::handle_messages_list_(AsyncWebServerRequest *request) {
+  auto messages = this->controller_->get_persistent_messages_snapshot();
   AsyncResponseStream *stream = request->beginResponseStream("application/json");
   stream->print("[");
-
-  bool first = true;
-  for (const auto &msg : messages) {
-    if (!first)
+  for (size_t i = 0; i < messages.size(); i++) {
+    if (i > 0)
       stream->print(",");
-    first = false;
-    write_message_json(stream, msg);
+    write_message_json_(stream, *messages[i]);
   }
-
   stream->print("]");
   request->send(stream);
 }
 
-void B48WebHandler::handle_api_messages_get(AsyncWebServerRequest *request, int message_id) {
-  if (this->controller_ == nullptr) {
-    this->send_json_error(request, 500, "Controller not initialized");
-    return;
-  }
-
-  std::lock_guard<std::mutex> lock(this->controller_->get_message_mutex());
-  auto *db = this->controller_->get_database_manager();
-  if (db == nullptr) {
-    this->send_json_error(request, 500, "Database not initialized");
-    return;
-  }
-
-  // Get all messages and find the one with matching ID
-  auto messages = db->get_active_persistent_messages();
-  for (const auto &msg : messages) {
+void B48WebHandler::handle_message_get_(AsyncWebServerRequest *request, int message_id) {
+  for (const auto &msg : this->controller_->get_persistent_messages_snapshot()) {
     if (msg->message_id == message_id) {
       AsyncResponseStream *stream = request->beginResponseStream("application/json");
-      write_message_json(stream, msg);
+      write_message_json_(stream, *msg);
       request->send(stream);
       return;
     }
   }
-
-  this->send_json_error(request, 404, "Message not found");
+  send_json_error_(request, 404, "Message not found");
 }
 
-void B48WebHandler::handle_api_messages_create(AsyncWebServerRequest *request) {
-  if (this->controller_ == nullptr) {
-    this->send_json_error(request, 500, "Controller not initialized");
-    return;
-  }
-
-  // Parse URL-encoded form data using request->arg()
-  int priority = 50;
-  int line_number = 0;
-  int tarif_zone = 0;
-  int duration_seconds = 0;
-  std::string static_intro;
-  std::string scrolling_message;
-  std::string next_message_hint;
-
-  if (request->hasParam("priority")) {
-    priority = atoi(request->arg("priority").c_str());
-  }
-  if (request->hasParam("line_number")) {
-    line_number = atoi(request->arg("line_number").c_str());
-  }
-  if (request->hasParam("tarif_zone")) {
-    tarif_zone = atoi(request->arg("tarif_zone").c_str());
-  }
-  if (request->hasParam("duration_seconds")) {
-    duration_seconds = atoi(request->arg("duration_seconds").c_str());
-  }
-  if (request->hasParam("static_intro")) {
-    static_intro = request->arg("static_intro");
-  }
-  if (request->hasParam("scrolling_message")) {
-    scrolling_message = request->arg("scrolling_message");
-  }
-  if (request->hasParam("next_message_hint")) {
-    next_message_hint = request->arg("next_message_hint");
-  }
-
-  ESP_LOGD(TAG, "Create message: priority=%d, line=%d, msg='%s'", priority, line_number, scrolling_message.c_str());
-
-  if (scrolling_message.empty()) {
-    this->send_json_error(request, 400, "scrolling_message is required");
-    return;
-  }
-
-  // Schedule message creation in main loop (avoids httpd stack overflow)
-  ESP_LOGD(TAG, "Scheduling add_message for main loop...");
-  this->controller_->schedule_add_message(priority, line_number, tarif_zone, static_intro, scrolling_message,
-                                          next_message_hint, duration_seconds);
-
-  // Return success immediately - actual work happens in main loop
-  this->send_json_success(request, "Message scheduled for creation");
-}
-
-void B48WebHandler::handle_api_messages_update(AsyncWebServerRequest *request, int message_id) {
-  if (this->controller_ == nullptr) {
-    this->send_json_error(request, 500, "Controller not initialized");
-    return;
-  }
-
-  // Parse form data - form always sends all fields
-  int priority = 50;
-  int line_number = 0;
-  int tarif_zone = 0;
-  int duration_seconds = 0;
-  std::string static_intro;
-  std::string scrolling_message;
-  std::string next_message_hint;
-
-  if (request->hasParam("priority")) {
-    priority = atoi(request->arg("priority").c_str());
-  }
-  if (request->hasParam("line_number")) {
-    line_number = atoi(request->arg("line_number").c_str());
-  }
-  if (request->hasParam("tarif_zone")) {
-    tarif_zone = atoi(request->arg("tarif_zone").c_str());
-  }
-  if (request->hasParam("duration_seconds")) {
-    duration_seconds = atoi(request->arg("duration_seconds").c_str());
-  }
-  if (request->hasParam("static_intro")) {
-    static_intro = request->arg("static_intro");
-  }
-  if (request->hasParam("scrolling_message")) {
-    scrolling_message = request->arg("scrolling_message");
-  }
-  if (request->hasParam("next_message_hint")) {
-    next_message_hint = request->arg("next_message_hint");
-  }
-
-  ESP_LOGD(TAG, "Scheduling update for message %d: priority=%d, line=%d", message_id, priority, line_number);
-
-  // Schedule update in main loop (avoids httpd stack overflow)
-  this->controller_->schedule_update_message(message_id, priority, line_number, tarif_zone, static_intro,
-                                             scrolling_message, next_message_hint, duration_seconds);
-
-  this->send_json_success(request, "Message update scheduled");
-}
-
-void B48WebHandler::handle_api_messages_delete(AsyncWebServerRequest *request, int message_id) {
-  if (this->controller_ == nullptr) {
-    this->send_json_error(request, 500, "Controller not initialized");
-    return;
-  }
-
-  ESP_LOGD(TAG, "Scheduling delete for message %d", message_id);
-
-  // Schedule delete in main loop (avoids httpd stack overflow)
-  this->controller_->schedule_delete_message(message_id);
-
-  this->send_json_success(request, "Message deletion scheduled");
-}
-
-void B48WebHandler::handle_api_refresh(AsyncWebServerRequest *request) {
-  if (this->controller_ == nullptr) {
-    this->send_json_error(request, 500, "Controller not initialized");
-    return;
-  }
-
-  ESP_LOGI(TAG, "Manual cache refresh triggered via API");
-  this->controller_->trigger_cache_refresh();
-  this->send_json_success(request, "Cache refresh triggered");
-}
-
-void B48WebHandler::handle_api_restart(AsyncWebServerRequest *request) {
-  ESP_LOGW(TAG, "Device restart requested via API");
-  this->send_json_success(request, "Device restarting...");
-
-  // Schedule restart after response is sent
-  App.schedule_dump_config();
-  delay(100);
-  App.safe_reboot();
-}
-
-void B48WebHandler::write_json_escaped(AsyncResponseStream *stream, const std::string &str) {
-  for (char c : str) {
-    if (c == '"')
-      stream->print("\\\"");
-    else if (c == '\\')
-      stream->print("\\\\");
-    else if (c == '\n')
-      stream->print("\\n");
-    else if (c == '\r')
-      stream->print("\\r");
-    else
-      stream->printf("%c", c);
-  }
-}
-
-void B48WebHandler::write_message_json(AsyncResponseStream *stream, const std::shared_ptr<MessageEntry> &msg) {
-  stream->printf("{\"id\":%d,\"priority\":%d,\"is_enabled\":true,\"line_number\":%d,\"tarif_zone\":%d",
-                 msg->message_id, msg->priority, msg->line_number, msg->tarif_zone);
-  stream->print(",\"static_intro\":\"");
-  write_json_escaped(stream, msg->static_intro);
-  stream->print("\",\"scrolling_message\":\"");
-  write_json_escaped(stream, msg->scrolling_message);
-  stream->print("\",\"next_message_hint\":\"");
-  write_json_escaped(stream, msg->next_message_hint);
-  stream->print("\"}");
-}
-
-void B48WebHandler::send_json_error(AsyncWebServerRequest *request, int code, const char *message) {
-  AsyncResponseStream *stream = request->beginResponseStream("application/json");
-  stream->print("{\"error\":\"");
-  stream->print(message);
-  stream->print("\"}");
-  request->send(stream);
-}
-
-void B48WebHandler::send_json_success(AsyncWebServerRequest *request, const char *message) {
-  AsyncResponseStream *stream = request->beginResponseStream("application/json");
-  stream->print("{\"success\":true,\"message\":\"");
-  stream->print(message);
-  stream->print("\"}");
-  request->send(stream);
-}
-
-int B48WebHandler::extract_message_id_from_url(const std::string &url) {
-  // URL format: /b48/api/v1/messages/{id}
-  std::string messages_prefix = std::string(API_BASE) + "/messages/";
-  if (url.rfind(messages_prefix, 0) != 0) {
-    return -1;
-  }
-
-  std::string id_str = url.substr(messages_prefix.length());
-  // Remove trailing slash if present
-  if (!id_str.empty() && id_str.back() == '/') {
-    id_str.pop_back();
-  }
-
-  if (id_str.empty()) {
-    return -1;
-  }
-
-  // Validate that it's a number
-  for (char c : id_str) {
-    if (!isdigit(c)) {
-      return -1;
+void B48WebHandler::handle_message_write_(AsyncWebServerRequest *request, WebOperation::Type type, int message_id) {
+  WebOperation op;
+  op.type = type;
+  op.message_id = message_id;
+  if (type != WebOperation::DELETE) {
+    op.priority = int_arg(request, "priority", 50);
+    op.line_number = int_arg(request, "line_number", 0);
+    op.tarif_zone = int_arg(request, "tarif_zone", 0);
+    op.duration_seconds = int_arg(request, "duration_seconds", 0);
+    op.static_intro = request->arg("static_intro");
+    op.scrolling_message = request->arg("scrolling_message");
+    op.next_message_hint = request->arg("next_message_hint");
+    if (op.scrolling_message.empty()) {
+      send_json_error_(request, 400, "scrolling_message is required");
+      return;
     }
   }
+  if (!this->controller_->enqueue_web_operation(std::move(op))) {
+    send_json_error_(request, 503, "Too many pending changes, try again");
+    return;
+  }
+  send_json_success_(request, "Change scheduled");
+}
 
-  return atoi(id_str.c_str());
+void B48WebHandler::send_json_error_(AsyncWebServerRequest *request, int code, const char *message) {
+  // Messages are fixed strings without characters that need JSON escaping
+  std::string body = std::string("{\"error\":\"") + message + "\"}";
+  request->send(code, "application/json", body.c_str());
+}
+
+void B48WebHandler::send_json_success_(AsyncWebServerRequest *request, const char *message) {
+  std::string body = std::string("{\"success\":true,\"message\":\"") + message + "\"}";
+  request->send(200, "application/json", body.c_str());
+}
+
+void B48WebHandler::write_message_json_(AsyncResponseStream *stream, const MessageEntry &msg) {
+  stream->printf("{\"id\":%d,\"priority\":%d,\"line_number\":%d,\"tarif_zone\":%d,\"duration_seconds\":%d,"
+                 "\"static_intro\":",
+                 msg.message_id, msg.priority, msg.line_number, msg.tarif_zone, msg.duration_seconds);
+  write_json_string_(stream, msg.static_intro);
+  stream->print(",\"scrolling_message\":");
+  write_json_string_(stream, msg.scrolling_message);
+  stream->print(",\"next_message_hint\":");
+  write_json_string_(stream, msg.next_message_hint);
+  stream->print("}");
+}
+
+void B48WebHandler::write_json_string_(AsyncResponseStream *stream, const std::string &str) {
+  std::string out;
+  out.reserve(str.size() + 2);
+  out += '"';
+  for (char c : str) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          char esc[8];
+          snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned char>(c));
+          out += esc;
+        } else {
+          out += c;
+        }
+    }
+  }
+  out += '"';
+  stream->print(out);
 }
 
 }  // namespace b48_display_controller

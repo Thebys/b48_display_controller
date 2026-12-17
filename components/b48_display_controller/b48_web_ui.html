@@ -207,7 +207,7 @@
                         <input type="number" id="tarif_zone" value="101">
                     </div>
                     <div class="form-group">
-                        <label for="duration">Duration (0=forever)</label>
+                        <label for="duration">Duration [s] (0 = forever, under 3600 = temporary, not saved)</label>
                         <input type="number" id="duration" min="0" value="0">
                     </div>
                 </div>
@@ -303,12 +303,18 @@
             }
         }
 
+        // Changes are queued on the device and applied by its main loop, so reload a moment later
+        function refreshSoon() {
+            setTimeout(() => { fetchMessages(); fetchStatus(); }, 800);
+        }
+
         function escapeHtml(text) {
             if (!text) return '';
             return text.replace(/&/g, '&amp;')
                        .replace(/</g, '&lt;')
                        .replace(/>/g, '&gt;')
-                       .replace(/"/g, '&quot;');
+                       .replace(/"/g, '&quot;')
+                       .replace(/'/g, '&#39;');
         }
 
         function showAlert(message, type) {
@@ -382,8 +388,7 @@
                 if (result.error) throw new Error(result.error);
                 showAlert(id ? 'Message updated' : 'Message created', 'success');
                 closeModal();
-                fetchMessages();
-                fetchStatus();
+                refreshSoon();
             } catch (e) {
                 showAlert('Error: ' + e.message, 'error');
             }
@@ -408,8 +413,7 @@
                 if (result.error) throw new Error(result.error);
                 showAlert('Message deleted', 'success');
                 closeDeleteModal();
-                fetchMessages();
-                fetchStatus();
+                refreshSoon();
             } catch (e) {
                 showAlert('Error: ' + e.message, 'error');
             }
@@ -421,8 +425,7 @@
                 const result = await res.json();
                 if (result.error) throw new Error(result.error);
                 showAlert('Cache refreshed - display will update shortly', 'success');
-                fetchMessages();
-                fetchStatus();
+                refreshSoon();
             } catch (e) {
                 showAlert('Error: ' + e.message, 'error');
             }

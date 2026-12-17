@@ -17,7 +17,8 @@ struct MessageEntry {
   bool is_ephemeral = false;
   int message_id = -1;         // -1 for ephemeral
   int priority = 50;           // 0-100
-  time_t expiry_time = 0;      // When this message expires
+  time_t expiry_time = 0;      // When this message expires (0 = never)
+  int duration_seconds = 0;    // Persistent messages: lifetime from datetime_added (0 = permanent)
   time_t last_display_time = 0; // Timestamp when message was last displayed
   int line_number = 0;        // Line number to display
   int tarif_zone = 0;         // Tariff zone to display

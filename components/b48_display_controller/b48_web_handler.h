@@ -5,57 +5,51 @@
 
 #include "esphome/core/component.h"
 #include "esphome/components/web_server_base/web_server_base.h"
-#include <memory>
+#include "b48_display_controller.h"
 
 namespace esphome {
 namespace b48_display_controller {
 
-// Forward declarations
-class B48DisplayController;
-
 /**
- * @brief Web handler for B48 Display Controller REST API and admin UI.
+ * REST API (/b48/api/v1/...) and admin UI (/b48/) on ESPHome's web server.
  *
- * Provides:
- * - REST API for CRUD operations on messages at /b48/api/v1/
- * - HTML admin UI at /b48/
- * - Thread-safe database access via controller mutex
+ * Runs in the httpd task, so it never touches the database: reads come from the controller's message cache
+ * snapshot, modifications are queued and executed by the controller in the main loop.
  *
- * Integrates with ESPHome's web_server_base for shared port and authentication.
+ * Routes (ESP-IDF's httpd only does GET/POST):
+ *   GET  /b48/                          admin UI
+ *   GET  /b48/api/v1/status             {"message_count", "uptime_seconds", "device_name"}
+ *   POST /b48/api/v1/refresh            reload the message cache from the database
+ *   POST /b48/api/v1/restart            reboot the device
+ *   GET  /b48/api/v1/messages           list of active persistent messages
+ *   POST /b48/api/v1/messages           create (form fields as in the UI)
+ *   GET  /b48/api/v1/messages/{id}      one message
+ *   POST /b48/api/v1/messages/{id}      update
+ *   POST /b48/api/v1/messages/{id}/delete
  */
 class B48WebHandler : public AsyncWebHandler, public Component {
  public:
   B48WebHandler(web_server_base::WebServerBase *base, B48DisplayController *controller)
       : base_(base), controller_(controller) {}
 
-  // Component interface
   void setup() override;
-  float get_setup_priority() const override;
+  float get_setup_priority() const override { return setup_priority::WIFI - 1.0f; }
 
-  // AsyncWebHandler interface
   bool canHandle(AsyncWebServerRequest *request) const override;
   void handleRequest(AsyncWebServerRequest *request) override;
 
  protected:
-  // API Handlers
-  void handle_api_messages_list(AsyncWebServerRequest *request);
-  void handle_api_messages_get(AsyncWebServerRequest *request, int message_id);
-  void handle_api_messages_create(AsyncWebServerRequest *request);
-  void handle_api_messages_update(AsyncWebServerRequest *request, int message_id);
-  void handle_api_messages_delete(AsyncWebServerRequest *request, int message_id);
-  void handle_api_status(AsyncWebServerRequest *request);
-  void handle_api_refresh(AsyncWebServerRequest *request);
-  void handle_api_restart(AsyncWebServerRequest *request);
+  void handle_index_(AsyncWebServerRequest *request);
+  void handle_status_(AsyncWebServerRequest *request);
+  void handle_messages_list_(AsyncWebServerRequest *request);
+  void handle_message_get_(AsyncWebServerRequest *request, int message_id);
+  void handle_message_write_(AsyncWebServerRequest *request, B48DisplayController::WebOperation::Type type,
+                             int message_id);
 
-  // UI Handler
-  void handle_index(AsyncWebServerRequest *request);
-
-  // Helper methods
-  void send_json_error(AsyncWebServerRequest *request, int code, const char *message);
-  void send_json_success(AsyncWebServerRequest *request, const char *message);
-  static void write_json_escaped(AsyncResponseStream *stream, const std::string &str);
-  void write_message_json(AsyncResponseStream *stream, const std::shared_ptr<struct MessageEntry> &msg);
-  int extract_message_id_from_url(const std::string &url);
+  static void send_json_error_(AsyncWebServerRequest *request, int code, const char *message);
+  static void send_json_success_(AsyncWebServerRequest *request, const char *message);
+  static void write_message_json_(AsyncResponseStream *stream, const MessageEntry &msg);
+  static void write_json_string_(AsyncResponseStream *stream, const std::string &str);
 
   web_server_base::WebServerBase *base_;
   B48DisplayController *controller_;

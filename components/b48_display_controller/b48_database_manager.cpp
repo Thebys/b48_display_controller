@@ -708,6 +708,7 @@ std::vector<std::shared_ptr<MessageEntry>> B48DatabaseManager::get_active_persis
       entry->next_message_hint = next_hint;
     time_t added_time = static_cast<time_t>(sqlite3_column_int64(stmt, 7));
     int duration_seconds = sqlite3_column_type(stmt, 8) == SQLITE_NULL ? 0 : sqlite3_column_int(stmt, 8);
+    entry->duration_seconds = duration_seconds;
     if (duration_seconds > 0)
       entry->expiry_time = added_time + duration_seconds;
     ESP_LOGV(TAG, "Loaded message ID=%d, Priority=%d, Duration=%d", entry->message_id, entry->priority,
