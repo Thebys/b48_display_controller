@@ -36,6 +36,16 @@ An ESPHome component that breathes new life into vintage BUSE120 LED displays by
 
 See `b48dc.example.yaml` for example ESPHome device configuration.
 
+**Requirements:**
+
+- ESPHome **2026.12.0 or newer**, ESP32 with the **ESP-IDF** framework (Arduino is not supported)
+- Copy `b48c_partitions.csv` next to your device YAML and reference it with `esp32: partitions:`.
+  It provides the `littlefs` data partition used for the SQLite database. OTA cannot change the
+  partition table, so a new device has to be flashed over serial once.
+- `api: custom_services: true` - the component registers its own Home Assistant actions
+- The bundled SQLite (`esp32-idf-sqlite3/`) is a patched copy, do not replace it with upstream
+  (see `BUGS.md`)
+
 **Getting Started**: This project requires some electronics knowledge for the level shifter setup. Feel free to reach out for help - integrating legacy displays can be tricky! Check `specs/` directory for documentation (note: under active development).
 
 ## ⚠️ Compatibility Note
