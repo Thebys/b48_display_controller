@@ -26,6 +26,7 @@
 #endif
 #include <rom/ets_sys.h>
 #include <sys/stat.h>
+#include <fcntl.h>  /* open(), O_RDWR, O_CREAT for the non-truncating create in esp32_Open */
 
 #include "shox96_0_2.h"
 
@@ -394,9 +395,15 @@ int esp32_Open( sqlite3_vfs * vfs, const char * path, sqlite3_file * file, int f
 
 	p->fd = fopen(path, mode);
 	if ( p->fd == NULL && (flags&SQLITE_OPEN_CREATE) && strcmp(mode, "r+") == 0 ) {
-		/* r+ failed and CREATE requested — create the file with w+ */
-		strcpy(mode, "w+");
-		p->fd = fopen(path, mode);
+		/* r+ failed and CREATE requested. Never use fopen("w+") here: it truncates, so a transient
+		** r+ failure (e.g. too many open files) on an existing database would wipe it (BUGS.md BUG-001).
+		** O_CREAT without O_TRUNC creates a missing file and leaves an existing one intact. */
+		int fd = open(path, O_RDWR | O_CREAT, 0644);
+		if ( fd >= 0 ) {
+			p->fd = fdopen(fd, "r+");
+			if ( p->fd == NULL )
+				close(fd);
+		}
 	}
 	if ( p->fd == NULL ) {
 		return SQLITE_CANTOPEN;
