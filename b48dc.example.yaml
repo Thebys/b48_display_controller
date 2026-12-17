@@ -107,7 +107,6 @@ b48_display_controller:
   transition_duration: 4
   time_sync_interval: 60
   emergency_priority_threshold: 95
-  run_tests_on_startup: false  # Set to true to run display tests on boot
   wipe_database_on_boot: false
   display_enable_pin: 5  # Optional: GPIO pin to enable display power
   purge_interval_hours: 24  # Purge disabled messages from database every 24 hours

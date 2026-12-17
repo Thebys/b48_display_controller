@@ -1,183 +1,92 @@
 #pragma once
 
 #include "esphome/core/component.h"
-#include "esphome/components/uart/uart.h"
+#include "esphome/components/api/custom_api_device.h"
 #include "esphome/components/sensor/sensor.h"
-#include <vector>
-#include <string>
+#include "esphome/components/uart/uart.h"
+
+#include <atomic>
 #include <ctime>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <atomic>
-
-#include <sqlite3.h>
+#include <string>
+#include <vector>
 
 #include "b48_database_manager.h"
 #include "buse120_serial_protocol.h"
-#include "b48_ha_integration.h"
 
 namespace esphome {
 namespace b48_display_controller {
 
-// Define the threshold (in seconds) below which messages are treated as ephemeral (not saved to DB)
-// 3600 seconds = 1 hour
-const int EPHEMERAL_DURATION_THRESHOLD_SECONDS = 3600;
+/// Messages with 0 < duration < this many seconds are ephemeral (kept in RAM only); all others are stored.
+static constexpr int EPHEMERAL_DURATION_THRESHOLD_SECONDS = 3600;
 
-// Forward declare HA integration class
-class B48HAIntegration;
-
-// Message entry structure is now defined in b48_database_manager.h
-// Don't redefine it here
-
-// Display state enum
-enum DisplayState {
-  TRANSITION_MODE,
-  DISPLAY_MESSAGE,
-  TIME_TEST_MODE,
-  CHARACTER_REVERSE_TEST_MODE,
-  IBIS_PROBE_TEST_MODE
-};
-
-class B48DisplayController : public Component {
+/**
+ * Drives a BUSE120 (IBIS) tram display: keeps the messages (persistent ones in SQLite on LittleFS, ephemeral ones in
+ * RAM), picks the next one to show and sends it over the UART. Also registers the Home Assistant actions.
+ *
+ * Display loop: TRANSITION (display cycle 6, the texts of the next message are sent) -> DISPLAY (cycle 0 scrolls
+ * the message for a length-based time) -> TRANSITION ... An emergency message (ephemeral, priority >= threshold)
+ * interrupts the loop immediately.
+ *
+ * Threading: everything runs in the main loop, except the web handler (httpd task), which only uses the thread-safe
+ * interface marked below. The database (SQLITE_THREADSAFE=0) is only ever touched from the main loop; message_mutex_
+ * guards the persistent message cache and the web operation queue.
+ */
+class B48DisplayController : public Component, public api::CustomAPIDevice {
  public:
-  B48DisplayController() = default;
-  ~B48DisplayController();
-
   void setup() override;
   void loop() override;
   void dump_config() override;
-  float get_setup_priority() const override { return esphome::setup_priority::LATE; }
+  void on_shutdown() override;
+  float get_setup_priority() const override { return setup_priority::LATE; }
 
-  // Configuration setters
-  void set_uart(uart::UARTComponent *uart) {
-    this->uart_ = uart;
-    this->serial_protocol_.set_uart(uart);
-  }
+  // --- Configuration (code generation) ---
+  void set_uart(uart::UARTComponent *uart) { this->serial_protocol_.set_uart(uart); }
   void set_database_path(const std::string &path) { this->database_path_ = path; }
-  void set_transition_duration(int duration) { this->transition_duration_ = duration; }
-  void set_time_sync_interval(int interval) { this->time_sync_interval_ = interval; }
+  void set_transition_duration(int seconds) { this->transition_duration_s_ = seconds; }
+  void set_time_sync_interval(int seconds) { this->time_sync_interval_s_ = seconds; }
   void set_emergency_priority_threshold(int threshold) { this->emergency_priority_threshold_ = threshold; }
-  void set_run_tests_on_startup(bool run_tests) { this->run_tests_on_startup_ = run_tests; }
   void set_wipe_database_on_boot(bool wipe) { this->wipe_database_on_boot_ = wipe; }
-
-  /**
-   * @brief Set a pin to be pulled high during setup to enable the display (testing only)
-   *
-   * This is only needed for testing setups where an additional enable pin needs
-   * to be pulled high to activate the display. In production hardware, this should
-   * be handled externally.
-   *
-   * @param pin GPIO pin number to pull high
-   */
+  /// Test boards only: GPIO pulled high at boot to power the display.
   void set_display_enable_pin(int pin) { this->display_enable_pin_ = pin; }
-
-  // HA Entity Setters (called from __init__.py)
-  void set_message_queue_size_sensor(sensor::Sensor *sensor);
-
-  // Configuration for database maintenance
   void set_purge_interval_hours(int hours) { this->purge_interval_hours_ = hours; }
+  void set_message_queue_size_sensor(sensor::Sensor *sensor) { this->message_queue_size_sensor_ = sensor; }
 
-  // Message management
+  // --- Message management (main loop: YAML lambdas, Home Assistant actions) ---
+
   /**
-   * @brief Adds a message to be displayed. Handles both persistent and ephemeral messages based on duration.
-   *
-   * If duration_seconds is > 0 and < EPHEMERAL_DURATION_THRESHOLD_SECONDS, the message is treated as ephemeral (not
-   * stored). If duration_seconds is 0 or negative, the message is persistent and never expires. If duration_seconds is
-   * >= EPHEMERAL_DURATION_THRESHOLD_SECONDS, the message is persistent with an expiration time.
-   *
-   * @param priority Message priority (0-100).
-   * @param line_number Target display line (1-based).
-   * @param tarif_zone Tarif zone for display.
-   * @param static_intro Static text before scrolling message.
-   * @param scrolling_message Main scrolling text.
-   * @param next_message_hint Hint text for the next message.
-   * @param duration_seconds Duration in seconds. Controls persistence and expiration.
-   * @param source_info Information about the message source (e.g., "HA Service").
-   * @param check_duplicates If true, prevents adding identical messages already in the DB.
-   * @return true if the message was added successfully, false otherwise.
+   * Adds a message. duration_seconds <= 0: permanent; 0 < duration < EPHEMERAL_DURATION_THRESHOLD_SECONDS: ephemeral
+   * (RAM only, shown until it expires); longer: stored with an expiry. Without a database every message is ephemeral.
+   * check_duplicates rejects a stored message whose scrolling text equals an active one.
    */
   bool add_message(int priority, int line_number, int tarif_zone, const std::string &static_intro,
                    const std::string &scrolling_message, const std::string &next_message_hint, int duration_seconds,
                    const std::string &source_info = "", bool check_duplicates = true);
-
   bool update_message(int message_id, int priority, bool is_enabled, int line_number, int tarif_zone,
                       const std::string &static_intro, const std::string &scrolling_message,
                       const std::string &next_message_hint, int duration_seconds = 0,
                       const std::string &source_info = "");
-
+  /// Disables a stored message; disabled messages are physically removed by the periodic purge.
   bool delete_persistent_message(int message_id);
-
-  // --- Public methods called by HA Integration Layer ---
   bool wipe_and_reinitialize_database();
-  void dump_database_for_diagnostics();
-
-  // --- Internal helper to update HA state ---
-  void update_ha_queue_size();
-
-  // Time test mode public methods
-  void start_time_test_mode();
-  void run_time_test_mode();
-  void stop_time_test_mode();
-  bool is_time_test_mode_active() const { return time_test_mode_active_; }
-  
-  // Character reverse test mode methods
-  void start_character_reverse_test_mode();
-  void run_character_reverse_test_mode();
-  void stop_character_reverse_test_mode();
-  bool is_character_reverse_test_mode_active() const { return character_reverse_test_mode_active_; }
-
-  // IBIS probe test mode methods
-  void start_ibis_probe_test_mode();
-  void run_ibis_probe_test_mode();
-  void stop_ibis_probe_test_mode();
-  bool is_ibis_probe_test_mode_active() const { return ibis_probe_test_active_; }
-
-  // Database maintenance methods
   bool purge_disabled_messages();
-  int get_purge_interval_hours() const { return this->purge_interval_hours_; }
+  void dump_database_for_diagnostics();
+  void display_filesystem_stats() { this->log_filesystem_stats_(); }
 
-  // Filesystem stats method for HA
-  void display_filesystem_stats() { log_filesystem_stats(); }
-
-  // --- Raw BUSE Command and State Machine Control ---
-  /**
-   * @brief Sends a raw command string directly to the BUSE120 display.
-   * This bypasses usual message formatting and directly uses the serial protocol's
-   * raw send capability. The protocol handler will add CR and checksum.
-   * @param raw_payload The raw command string.
-   */
+  // --- Manual display control (Home Assistant actions) ---
+  /// Sends a raw IBIS command (\xHH escapes allowed); only while the state machine is paused.
   void send_raw_buse_command(const std::string &raw_payload);
-
-  /**
-   * @brief Pauses the main display state machine.
-   * Display updates will halt, but background tasks may continue.
-   */
   void pause_state_machine();
-
-  /**
-   * @brief Resumes the main display state machine.
-   */
   void resume_state_machine();
+  bool is_state_machine_paused() const { return this->state_machine_paused_.load(); }
 
-  /**
-   * @brief Checks if the state machine is currently paused.
-   * @return true if paused, false otherwise.
-   */
-  bool is_state_machine_paused() const;
+  // --- Thread-safe interface (also used by the web handler from the httpd task) ---
 
-  /**
-   * @brief Trigger a refresh of the message cache from database.
-   * Thread-safe: only sets a flag, the refresh runs in the main loop.
-   */
+  /// Reloads the message cache from the database in the main loop.
   void trigger_cache_refresh() { this->pending_message_cache_refresh_.store(true); }
-
-  // --- Interface for the web handler (runs in the httpd task) ---
-  //
-  // Threading invariant: the SQLite database (SQLITE_THREADSAFE=0) is only ever touched from the main loop task.
-  // The web handler never calls the database: it reads a snapshot of the message cache and queues modifications,
-  // which the main loop executes. message_mutex_ guards only the in-RAM caches and the operation queue.
 
   /// A message modification requested by the web UI, executed later in the main loop.
   struct WebOperation {
@@ -192,146 +101,85 @@ class B48DisplayController : public Component {
     std::string next_message_hint;
   };
   static constexpr size_t MAX_PENDING_WEB_OPERATIONS = 8;
-
-  /// Thread-safe. Returns false when the queue is full (the request should be retried later).
+  /// Returns false when the queue is full (the request should be retried later).
   bool enqueue_web_operation(WebOperation op);
-
-  /// Thread-safe copy of the active persistent messages as last loaded from the database.
+  /// Copy of the active persistent messages as last loaded from the database.
   std::vector<std::shared_ptr<MessageEntry>> get_persistent_messages_snapshot();
-
-  /// Thread-safe. Reboots the device from the main loop (after the HTTP response has been sent).
+  /// Reboots the device from the main loop (after the HTTP response has been sent).
   void request_restart() { this->restart_requested_.store(true); }
 
  protected:
-  // Database methods
-  bool init_database();
-  bool refresh_message_cache();
-  void check_expired_messages();
-  void check_expired_ephemeral_messages();
-  void check_purge_interval();  // Periodic check for message purging
+  enum class State { TRANSITION, DISPLAY };
 
-  // Setup helper methods
-  bool initialize_filesystem();
-  bool check_database_prerequisites();
-  bool initialize_database();
-  bool handle_database_wipe();
-  void display_startup_message(bool db_initialized);
+  // Setup
+  void register_actions_();
+  bool initialize_filesystem_();
+  bool initialize_database_();
+  void log_filesystem_stats_();
 
-  // Display algorithm methods
-  std::shared_ptr<MessageEntry> select_next_message();
-  int calculate_display_duration(const std::shared_ptr<MessageEntry> &msg);
-  void update_message_display_stats(const std::shared_ptr<MessageEntry> &msg);
+  // Main loop steps
+  void process_pending_web_operations_();
+  bool refresh_message_cache_();
+  void run_maintenance_();
+  void sync_display_time_();
+  void enter_state_(State state);
+  void run_transition_();
+  void run_display_();
 
-  // BUSE120 protocol methods - now delegated to the serial_protocol_ object
-  void send_line_number(int line);
-  void send_tarif_zone(int zone);
-  void send_static_intro(const std::string &text);
-  void send_scrolling_message(const std::string &text);
-  void send_next_message_hint(const std::string &text);
-  void send_time_update();
-  void switch_to_cycle(int cycle);
-  void send_commands_for_message(const std::shared_ptr<MessageEntry> &msg);
+  // Message selection and output
+  std::shared_ptr<MessageEntry> select_next_message_();
+  time_t last_shown_time_(const MessageEntry &msg) const;
+  void record_shown_(const std::shared_ptr<MessageEntry> &msg);
+  uint32_t display_duration_ms_(const MessageEntry &msg) const;
+  void send_message_(const MessageEntry &msg);
+  void show_system_message_(const char *intro, const char *text, const char *hint);
+  void update_ha_queue_size_();
 
-  // Display state machine methods
-  void run_transition_mode();
-  void run_message_preparation();
-  void run_display_message();
-  void display_fallback_message();
-  void check_for_emergency_messages();
+  // Home Assistant action adapters (actions need void return types and int32_t / by-value arguments)
+  void on_delete_message_action_(int32_t message_id) { this->delete_persistent_message(message_id); }
+  void on_wipe_database_action_() { this->wipe_and_reinitialize_database(); }
+  void on_purge_action_() { this->purge_disabled_messages(); }
+  void on_raw_command_action_(std::string payload) { this->send_raw_buse_command(payload); }
 
-  // Self-test methods
-  void runSelfTests();
-  bool testFilesystemMount();
-  bool testSqliteBasicOperations();
-  bool testSerialProtocol();
-  bool test_czech_character_preservation();
-  bool test_czech_character_encoding();
-  bool executeTest(bool (B48DisplayController::*testMethod)(), const char* testName);
-
-  // Persistence test
-  bool testDatabasePersistence();
-
- private:
-  // Member variables
-  uart::UARTComponent *uart_{nullptr};
+  // Configuration
+  BUSE120SerialProtocol serial_protocol_;
   std::string database_path_;
-  int transition_duration_{4};
-  int time_sync_interval_{10};
+  int transition_duration_s_{4};
+  int time_sync_interval_s_{60};
   int emergency_priority_threshold_{95};
-  bool run_tests_on_startup_{false};
   bool wipe_database_on_boot_{false};
-
-  // Pin configuration for testing
-  int display_enable_pin_{-1};  // Default to -1 (disabled)
-
-  // Serial protocol handler
-  BUSE120SerialProtocol serial_protocol_{};
-
-  // Database manager
-  std::unique_ptr<B48DatabaseManager> db_manager_{nullptr};
-
-  // Message cache
-  std::vector<std::shared_ptr<MessageEntry>> persistent_messages_;
-  std::vector<std::shared_ptr<MessageEntry>> ephemeral_messages_;
-  std::shared_ptr<MessageEntry> current_message_{nullptr};
-
-  // State tracking
-  DisplayState state_{TRANSITION_MODE};
-  bool should_interrupt_{false};
-  unsigned long state_change_time_{0};
-  unsigned long last_time_sync_{0};
-  unsigned long last_ephemeral_check_time_{0};
-  time_t current_time_{0};
-  unsigned long current_display_duration_ms_{5000};  // Store calculated display duration
-
-  // Threading protection
-  std::mutex message_mutex_;
-
-  // HA Integration Layer instance
-  std::unique_ptr<B48HAIntegration> ha_integration_{nullptr};
-
-  // Stored sensor for HA integration
+  int display_enable_pin_{-1};
+  int purge_interval_hours_{24};
   sensor::Sensor *message_queue_size_sensor_{nullptr};
 
-  // Tracking last display times for persistent messages
-  std::map<int, time_t> last_display_times_;
+  std::unique_ptr<B48DatabaseManager> db_manager_;
 
-  // Time test mode variables
-  bool time_test_mode_active_{false};
-  int current_time_test_value_{0}; // Will count from 0 to 2459
-  unsigned long last_time_test_update_{0};
-  static constexpr unsigned long TIME_TEST_INTERVAL_MS = 500; // 500ms between updates
-  
-  // Character reverse test mode variables
-  bool character_reverse_test_mode_active_{false};
-  int current_character_test_value_{0}; // Character code to test
-  unsigned long last_character_test_update_{0};
-  static constexpr unsigned long CHARACTER_TEST_INTERVAL_MS = 30000; // 1 minute between updates
+  // Messages. persistent_messages_ is shared with the httpd task (guarded by message_mutex_);
+  // ephemeral_messages_ (sorted by priority, highest first) is only used by the main loop.
+  std::mutex message_mutex_;
+  std::vector<std::shared_ptr<MessageEntry>> persistent_messages_;
+  std::vector<std::shared_ptr<MessageEntry>> ephemeral_messages_;
+  std::map<int, time_t> persistent_last_shown_;  // message_id -> when it was last shown
+  std::shared_ptr<MessageEntry> current_message_;
 
-  // IBIS probe test mode variables
-  bool ibis_probe_test_active_{false};
-  int current_probe_step_{0};
-  unsigned long last_probe_update_{0};
-  static constexpr unsigned long IBIS_PROBE_INTERVAL_MS = 6000; // 6 seconds per probe step
-
-  // Database maintenance variables
-  time_t last_purge_time_{0};
-  int purge_interval_hours_{24};  // Default to daily purge
-
-  // Helper to schedule refresh of message cache on loopTask
-  std::atomic<bool> pending_message_cache_refresh_{false};
-
-  // Web UI modifications waiting for the main loop (guarded by message_mutex_)
-  std::deque<WebOperation> pending_web_ops_;
-  void process_pending_web_operations();
-  std::atomic<bool> restart_requested_{false};
-
-  bool first_cycle_in_state_{true};
-
-  // State machine pause flag
+  // State machine
+  State state_{State::TRANSITION};
+  bool state_entered_{true};    // First loop() in the current state
+  bool should_interrupt_{false};  // An emergency message arrived
+  uint32_t state_change_ms_{0};
+  uint32_t current_display_duration_ms_{5000};
   std::atomic<bool> state_machine_paused_{false};
 
-  void log_filesystem_stats();
+  // Periodic tasks
+  uint32_t last_time_sync_ms_{0};
+  uint32_t last_ephemeral_check_ms_{0};
+  uint32_t last_expiry_check_ms_{0};
+  time_t last_purge_time_{0};
+
+  // Cross-task requests
+  std::deque<WebOperation> pending_web_ops_;  // Guarded by message_mutex_
+  std::atomic<bool> pending_message_cache_refresh_{false};
+  std::atomic<bool> restart_requested_{false};
 };
 
 }  // namespace b48_display_controller
